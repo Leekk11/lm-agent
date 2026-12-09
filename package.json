@@ -1,0 +1,14 @@
+{
+  "name": "lm-agent",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Minimalist, token-efficient local coding & desktop agent for LM Studio in the spirit of Claude Code.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js --open",
+    "serve": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
