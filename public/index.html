@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LM Agent</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <button class="brand" id="btn-sessions" title="История чатов (Ctrl+H)"><span class="star">✻</span> LM Agent</button>
+    <button class="cwd" id="btn-cwd" title="Сменить рабочую папку"><span class="ic">⌂</span><span id="cwd-text">…</span></button>
+    <div class="grow"></div>
+    <div class="model-wrap">
+      <button class="model" id="btn-model" title="Модель LM Studio"><span class="led" id="led"></span><span id="model-text">модель</span><span class="chev">▾</span></button>
+      <div class="menu" id="model-menu" hidden></div>
+    </div>
+    <button class="icon" id="btn-artifacts" title="Артефакты" hidden>▣<span class="badge" id="art-count"></span></button>
+    <button class="icon" id="btn-settings" title="Настройки (Ctrl+,)">⚙</button>
+  </header>
+
+  <div id="body">
+    <main id="scroll">
+      <div id="log"></div>
+      <div id="tail"></div>
+    </main>
+    <aside id="panel">
+      <div class="panel-head">
+        <div class="tabs" id="art-tabs"></div>
+        <div class="panel-actions">
+          <button id="art-view" title="Код / превью">‹›</button>
+          <button id="art-copy" title="Копировать">⧉</button>
+          <button id="art-save" title="Сохранить в рабочую папку">⤓</button>
+          <button id="art-open" title="Открыть отдельно">↗</button>
+          <button id="art-close" title="Закрыть">✕</button>
+        </div>
+      </div>
+      <div class="panel-body" id="art-body"></div>
+    </aside>
+  </div>
+
+  <footer id="bottom">
+    <div class="dock">
+      <div id="spinner" hidden><span class="glyph" id="sp-glyph">✻</span><span class="verb" id="sp-verb">Размышляю…</span><span class="meta" id="sp-meta"></span></div>
+      <div id="approve" hidden></div>
+      <div id="queue" hidden></div>
+      <div id="attach" hidden></div>
+      <div class="input" id="input-box">
+        <span class="prompt">&gt;</span>
+        <textarea id="input" rows="1" placeholder="Спроси что-нибудь или опиши задачу…  (/ — команды)" spellcheck="false"></textarea>
+        <input type="file" id="file-input" multiple hidden>
+        <button class="attach-btn" id="btn-attach" title="Прикрепить файлы или изображения (или перетащи в окно)">+</button>
+        <div class="slash" id="slash" hidden></div>
+      </div>
+      <div class="hints">
+        <button id="mode" class="mode" title="Shift+Tab — сменить режим"></button>
+        <span class="sep">·</span><button id="think" class="mode" title="Размышления модели"></button>
+        <div class="grow"></div>
+        <span id="stats"></span>
+        <span class="ctx" id="ctx" title="Заполнение контекста"><i id="ctx-bar"></i></span>
+      </div>
+    </div>
+  </footer>
+
+  <div id="drawer" class="drawer"><div class="drawer-head"><b>История</b><button id="new-chat">+ Новый чат</button></div><div id="sessions"></div></div>
+  <div id="scrim"></div>
+  <div id="settings" class="modal" hidden></div>
+  <div id="lightbox" hidden><img id="lightbox-img" alt=""></div>
+  <div id="toast"></div>
+</div>
+<script src="md.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
