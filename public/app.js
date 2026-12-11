@@ -70,7 +70,8 @@
   }
   function thinkNode(text, live) {
     const m = el('div', 'msg think' + (live ? ' live' : ''));
-    m.innerHTML = `<span class="gut">✻</span><div class="body"><details><summary>${live ? 'Размышляю…' : 'Размышление'}</summary><pre></pre></details></div>`;
+    const tok = text ? Math.max(1, Math.round(text.length / 3.6)) : 0;
+    m.innerHTML = `<span class="gut">✻</span><div class="body"><details><summary>${live ? 'Размышляю…' : `Размышление${tok ? ' · ~' + fmt(tok) + ' ток.' : ''}`}</summary><pre></pre></details></div>`;
     m.querySelector('pre').textContent = text || '';
     return m;
   }
@@ -176,7 +177,12 @@
   }
   function closeBlocks() {
     if (cur.text) { cur.text.node.classList.remove('streaming'); cur.text.node.querySelector('.md').innerHTML = MD.render(cur.text.buf); }
-    if (cur.think) { const n = cur.think.node; n.classList.remove('live'); n.querySelector('summary').textContent = `Размышление · ${((Date.now() - cur.think.t0) / 1000).toFixed(1)}с`; }
+    if (cur.think) {
+      const n = cur.think.node;
+      const tok = Math.max(1, Math.round(cur.think.buf.length / 3.6));
+      n.classList.remove('live');
+      n.querySelector('summary').textContent = `Размышление · ~${fmt(tok)} ток. · ${((Date.now() - cur.think.t0) / 1000).toFixed(1)}с`;
+    }
     cur = { text: null, think: null };
   }
 
@@ -224,7 +230,12 @@
       cur.think.buf += d.d; sp.tokens += d.d.length / 3.6; phase('Размышляю…'); scheduleRender();
     });
     on('text', d => {
-      if (cur.think) { const t = cur.think; cur.think = null; t.node.classList.remove('live'); t.node.querySelector('pre').textContent = t.buf; t.node.querySelector('summary').textContent = `Размышление · ${((Date.now() - t.t0) / 1000).toFixed(1)}с`; }
+      if (cur.think) {
+        const t = cur.think; cur.think = null;
+        const tok = Math.max(1, Math.round(t.buf.length / 3.6));
+        t.node.classList.remove('live'); t.node.querySelector('pre').textContent = t.buf;
+        t.node.querySelector('summary').textContent = `Размышление · ~${fmt(tok)} ток. · ${((Date.now() - t.t0) / 1000).toFixed(1)}с`;
+      }
       if (!cur.text) { const n = add(textNode('')); n.classList.add('streaming'); cur.text = { buf: '', node: n }; }
       cur.text.buf += d.d; sp.tokens += d.d.length / 3.6; phase('Пишу…'); scheduleRender();
     });
@@ -292,6 +303,8 @@
     $('led').className = 'led ' + (S.online === false ? 'off' : S.models.length ? 'on' : '');
   }
   const MODES = { ask: ['? спрашивать разрешение', ''], edits: ['⏵⏵ авто-правки файлов', 'hot'], auto: ['⏵⏵⏵ полный автопилот', 'danger'] };
+  const PRESETS = ['auto', 'chat', 'code', 'desktop', 'custom'];
+  const PRESET_LABEL = { auto: '⚡ авто-набор', chat: '💬 чат (0т)', code: '⌨ код', desktop: '🖱 экран', custom: '⚙ всё' };
   const THINK_LEVELS = ['off', 'on', 'low', 'medium', 'high', 'xhigh', 'max'];
   const THINK_LABEL = { off: 'выкл', on: 'вкл', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
   const thinkVal = v => (v === true || v === 'вкл') ? 'on' : (!v || v === 'none' || v === 'выкл') ? 'off' : (THINK_LEVELS.includes(String(v).toLowerCase()) ? String(v).toLowerCase() : 'off');
@@ -303,9 +316,18 @@
     const cur = thinkVal(S.config.thinking);
     setThink(THINK_LEVELS[(THINK_LEVELS.indexOf(cur) + 1) % THINK_LEVELS.length]);
   }
+  function cyclePreset() {
+    const cur = S.config.toolPreset || 'auto';
+    const next = PRESETS[(PRESETS.indexOf(cur) + 1) % PRESETS.length];
+    S.config.toolPreset = next; updateHints(); setConfig({ toolPreset: next });
+    toast('Инструменты: ' + PRESET_LABEL[next]);
+  }
   function updateHints() {
     const [t, c] = MODES[S.config.mode] || MODES.ask;
     $('mode').textContent = t; $('mode').className = 'mode ' + c;
+    const pr = S.config.toolPreset || 'auto';
+    $('preset').textContent = PRESET_LABEL[pr] || PRESET_LABEL.auto;
+    $('preset').className = 'mode' + (pr === 'chat' || pr === 'auto' ? ' hot' : '');
     const th = thinkVal(S.config.thinking);
     $('think').textContent = '✻ размышления: ' + THINK_LABEL[th];
     $('think').title = 'Клик — переключить степень размышлений (low–max добавляют короткую инструкцию глубины в промпт)';
@@ -319,6 +341,7 @@
     S.config.mode = next; updateHints(); setConfig({ mode: next });
   }
   $('mode').onclick = cycleMode;
+  $('preset').onclick = cyclePreset;
   $('think').onclick = cycleThink;
 
   function renderModels() {
@@ -453,6 +476,7 @@
       <h3>Инструменты</h3>
       ${Object.keys(TOOL_NAMES).map(k => `<div class="field"><label>${TOOL_NAMES[k][0]}<small>${TOOL_NAMES[k][1]} · ≈${(o.groups || {})[k] || '?'} ток.</small></label><button class="switch${c.tools[k] ? ' on' : ''}" data-tool="${k}"></button></div>`).join('')}
       <h3>Ускорение Prompt Processing</h3>
+      <div class="field"><label>Турбо-схемы (Zero-Schema)<small>передаёт инструменты в 1 строку &lt;tc&gt; вместо тяжёлых JSON Schema (−80% токенов)</small></label><button class="switch${c.turboTools !== false ? ' on' : ''}" id="set-turbo"></button></div>
       <div class="field"><label>Профиль prefill<small>объём чтения файлов, вывода команд и качество скриншотов</small></label><div class="seg" id="set-prof">${PROFILES.map(([k, l]) => `<button class="${(c.prefillProfile || 'fast') === k ? 'on' : ''}" data-prof="${k}">${l}</button>`).join('')}</div></div>
       <div class="field"><label>Забывать шаги после задачи<small>в контексте остаются только твой запрос и итог работы (размышления и логи забываются)</small></label><button class="switch${c.forgetSteps !== false ? ' on' : ''}" id="set-forget"></button></div>
       <div class="field"><label>Прогрев KV-кэша<small>заранее прогоняет префикс при смене модели/настроек</small></label><button class="switch${c.warmup ? ' on' : ''}" id="set-warm"></button></div>
@@ -466,6 +490,7 @@
       <div class="overhead">Каждый запрос несёт системный промпт ≈ <b>${o.system}</b> ток. + инструменты ≈ <b>${o.tools}</b> ток. Префикс стабилен, поэтому LM Studio переиспользует KV-кэш.</div>`;
     m.querySelector('#set-close').onclick = closeSettings;
     m.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => { b.classList.toggle('on'); setConfig({ tools: { [b.dataset.tool]: b.classList.contains('on') } }); });
+    m.querySelector('#set-turbo').onclick = e => { e.target.classList.toggle('on'); setConfig({ turboTools: e.target.classList.contains('on') }); };
     m.querySelectorAll('#set-prof button').forEach(b => b.onclick = () => setConfig({ prefillProfile: b.dataset.prof }));
     m.querySelector('#set-forget').onclick = e => { e.target.classList.toggle('on'); setConfig({ forgetSteps: e.target.classList.contains('on') }); };
     m.querySelector('#set-warm').onclick = e => { e.target.classList.toggle('on'); setConfig({ warmup: e.target.classList.contains('on') }); };
@@ -485,7 +510,7 @@
   const COMMANDS = [
     ['/help', 'список команд'], ['/new', 'новый чат'], ['/clear', 'новый чат'], ['/compact', 'сжать контекст в краткую сводку'],
     ['/resume', 'история чатов'], ['/model', 'выбрать модель'], ['/cwd', 'сменить рабочую папку'], ['/mode', 'режим разрешений: ask | edits | auto'],
-    ['/think', 'размышления: off | on | low | medium | high | xhigh | max'], ['/tools', 'вкл/выкл группу: files shell artifact web computer subagent'], ['/context', 'сколько токенов съедает обвязка'], ['/warmup', 'прогреть KV-кэш префикса в LM Studio'],
+    ['/think', 'размышления: off | on | low | medium | high | xhigh | max'], ['/preset', 'пресет инструментов: auto | chat | code | desktop | custom'], ['/tools', 'вкл/выкл группу: files shell artifact web computer subagent'], ['/context', 'сколько токенов съедает обвязка'], ['/warmup', 'прогреть KV-кэш префикса в LM Studio'], ['/bench', 'замерить скорость Prompt Processing (TTFT и tok/s)'],
     ['/artifacts', 'показать панель артефактов'], ['/settings', 'настройки'], ['/open', 'открыть рабочую папку в проводнике']
   ];
   let slashSel = 0;
@@ -531,7 +556,9 @@
         add(textNode(`**Контекст**\n\n| | токены |\n|---|---|\n| системный промпт | ≈${o.system} |\n| инструменты | ≈${o.tools} |\n| последний запрос | ${u ? u.prompt : '—'} |\n| окно модели | ${S.ctx || '—'} |\n\nИстория append-only без изменения прошлых сообщений для сохранения KV-кэша; размышления \`<think>\` вырезаются при сохранении, старые скриншоты ротируются; при 80% окна история сжимается в сводку.`));
         return true;
       }
+      case '/preset': if (PRESETS.includes(arg)) { S.config.toolPreset = arg; updateHints(); setConfig({ toolPreset: arg }); toast('Пресет: ' + PRESET_LABEL[arg]); } else cyclePreset(); return true;
       case '/warmup': toast('Прогреваю KV-кэш…'); api('warmup', {}).then(r => toast(r.ok ? 'KV-кэш прогрет ✓' : 'Не удалось прогреть')).catch(e => toast(e.message)); return true;
+      case '/bench': closeSettings(); toast('Запускаю бенчмарк…'); api('bench', {}).catch(e => toast(e.message)); return true;
       case '/artifacts': if (S.artOrder.length) openArtifact(S.artCur || S.artOrder[S.artOrder.length - 1]); else toast('Артефактов пока нет'); return true;
       case '/settings': openSettings(); return true;
       case '/open': api('open', { cwd: true }); return true;
