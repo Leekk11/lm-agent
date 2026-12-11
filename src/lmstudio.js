@@ -82,6 +82,7 @@ class LMStudio {
     const cap = this.effortCap[model];
     if (!effort || !cap) return effort;
     if (cap === 'off') return undefined;
+    if (cap === 'binary') return (effort === 'off' || effort === 'none') ? effort : 'on';
     if (cap === 'high' && (effort === 'max' || effort === 'xhigh')) return 'high';
     if (cap === 'xhigh' && effort === 'max') return 'xhigh';
     return effort;
@@ -138,6 +139,8 @@ class LMStudio {
           const text = await res.text();
           if (this.flags.usage && /stream_options|include_usage/i.test(text)) { this.flags.usage = false; continue; }
           if (payload.reasoning_effort && /reasoning/i.test(text)) {
+            if (effort === 'off') { effort = 'none'; continue; }
+            if (/supported settings.*'on'|'off',\s*'on'/i.test(text)) { this.effortCap[body.model] = 'binary'; effort = (effort === 'none' ? 'off' : 'on'); continue; }
             if (effort === 'max') { this.effortCap[body.model] = 'xhigh'; effort = 'xhigh'; continue; }
             if (effort === 'xhigh') { this.effortCap[body.model] = 'high'; effort = 'high'; continue; }
             this.effortCap[body.model] = 'off'; effort = undefined; continue;
@@ -211,15 +214,18 @@ class LMStudio {
     split.flush();
     out.tEnd = Date.now();
     out.calls = out.calls.filter(Boolean);
-    // Fallback: some models print tool calls as text.
-    if (!out.calls.length && /<tool_call>/.test(out.content)) {
-      const re = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
+    // Parse inline zero-schema tool calls (<tc>...</tc> or <tool_call>...</tool_call>).
+    if (!out.calls.length && /<(?:tc|tool_call)>/.test(out.content)) {
+      const re = /<(tc|tool_call)>\s*([\s\S]*?)\s*<\/\1>/g;
       let m;
       while ((m = re.exec(out.content))) {
         try {
-          const j = JSON.parse(m[1]);
-          out.calls.push({ id: '', name: j.name, args: JSON.stringify(j.arguments || j.parameters || {}) });
-        } catch (e) { /* ignore */ }
+          const j = JSON.parse(m[2]);
+          const name = j.n || j.name;
+          if (!name) continue;
+          const args = j.a || j.arguments || j.parameters || {};
+          out.calls.push({ id: '', name, args: typeof args === 'string' ? args : JSON.stringify(args) });
+        } catch (e) { /* ignore malformed inline call */ }
       }
       if (out.calls.length) out.content = out.content.replace(re, '').trim();
     }

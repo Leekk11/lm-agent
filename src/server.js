@@ -17,8 +17,8 @@ fs.mkdirSync(DATA, { recursive: true });
 const DEFAULTS = {
   baseUrl: 'http://127.0.0.1:1234', model: '', cwd: os.homedir(), mode: 'ask',
   tools: { shell: true, files: true, artifact: true, web: true, computer: false, subagent: true },
-  thinking: 'off', maxTokens: 8192, temperature: 0.3, maxSteps: 40, shotWidth: 1024,
-  forgetSteps: true, prefillProfile: 'fast', warmup: false, recent: []
+  toolPreset: 'auto', turboTools: true, thinking: 'off', maxTokens: 8192, temperature: 0.3, maxSteps: 40, shotWidth: 768,
+  forgetSteps: true, prefillProfile: 'fast', warmup: true, recent: []
 };
 const THINK_LEVELS = new Set(['off', 'on', 'low', 'medium', 'high', 'xhigh', 'max']);
 const normThink = v => (v === true || v === 'вкл') ? 'on' : (!v || v === 'none' || v === 'выкл') ? 'off' : (THINK_LEVELS.has(String(v).toLowerCase()) ? String(v).toLowerCase() : 'off');
@@ -93,7 +93,7 @@ function setCwd(dir) {
   broadcast('config', { config, overhead: agent.overhead() });
 }
 
-const ALLOWED = ['baseUrl', 'model', 'mode', 'tools', 'thinking', 'maxTokens', 'temperature', 'maxSteps', 'shotWidth', 'forgetSteps', 'prefillProfile', 'warmup'];
+const ALLOWED = ['baseUrl', 'model', 'mode', 'tools', 'toolPreset', 'turboTools', 'thinking', 'maxTokens', 'temperature', 'maxSteps', 'shotWidth', 'forgetSteps', 'prefillProfile', 'warmup'];
 
 // ───────────── server
 let token = crypto.randomBytes(18).toString('hex');
@@ -143,6 +143,7 @@ async function handle(req, res) {
         return send(res, 200, { ok: true });
       }
       case '/api/warmup': return send(res, 200, { ok: await agent.warmup() });
+      case '/api/bench': return send(res, 200, { rows: await agent.benchmark() });
       case '/api/send':
         if (agent.busy) return send(res, 409, { error: 'Агент занят' });
         agent.send(String(b.text || ''), b.images, b.files);

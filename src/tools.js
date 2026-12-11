@@ -3,41 +3,38 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 
-// ───────────────────────── tool schemas (kept terse: every token here is paid on every request)
+// ───────────────────────── tool schemas (ultra-terse for fast prefill; every token is paid on every step)
 const str = d => (d ? { type: 'string', description: d } : { type: 'string' });
 const int = d => (d ? { type: 'integer', description: d } : { type: 'integer' });
+const bool = { type: 'boolean' };
 const fn = (name, description, properties, required) =>
   ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } });
 
 const GROUPS = {
-  shell: [fn('sh', 'Run a PowerShell command in cwd. bg=true for servers/long jobs.',
-    { cmd: str(), timeout: int('seconds, default 120'), bg: { type: 'boolean' } }, ['cmd'])],
+  shell: [fn('sh', 'PS cmd in cwd', { cmd: str(), timeout: int(), bg: bool }, ['cmd'])],
   files: [
-    fn('read', 'Read a text file with line numbers.', { path: str(), from: int(), to: int() }, ['path']),
-    fn('write', 'Create or overwrite a file with full content.', { path: str(), content: str() }, ['path', 'content']),
-    fn('edit', 'Replace an exact, unique snippet in a file.', { path: str(), old: str(), new: str() }, ['path', 'old', 'new'])
+    fn('read', 'Read lines', { path: str(), from: int(), to: int() }, ['path']),
+    fn('write', 'Write file', { path: str(), content: str() }, ['path', 'content']),
+    fn('edit', 'Edit text', { path: str(), old: str(), new: str() }, ['path', 'old', 'new'])
   ],
-  artifact: [fn('artifact', 'Show rich output in the side panel. Reuse id to update.',
-    { id: str('short slug'), title: str(), type: { type: 'string', enum: ['html', 'markdown', 'svg', 'code'] }, lang: str(), content: str('full content; html must be self-contained') },
+  artifact: [fn('artifact', 'Panel UI/doc',
+    { id: str(), title: str(), type: { type: 'string', enum: ['html', 'markdown', 'svg', 'code'] }, lang: str(), content: str() },
     ['id', 'title', 'type', 'content'])],
   web: [
-    fn('web_search', 'Search the web.', { q: str() }, ['q']),
-    fn('fetch', 'Get readable text of a URL.', { url: str(), start: int('char offset') }, ['url'])
+    fn('web_search', 'Search', { q: str() }, ['q']),
+    fn('fetch', 'Get URL', { url: str(), start: int() }, ['url'])
   ],
-  computer: [fn('computer', 'Unlimited virtual multi-cursor desktop control. Spawn any number of named cursors (drawn as colored arrows), move/drag/path/batch across them.',
+  computer: [fn('computer', 'Desktop: screenshot(count,rx,ry,rw,rh)|click|double_click|right_click|middle_click|mouse_down|mouse_up|move|drag|path(points)|scroll(dy)|type(text)|key|key_down|key_up|wait(ms)|batch(steps)|cursors(op:spawn|list|clear|remove|overlay,items,count)',
     {
-      action: { type: 'string', enum: ['screenshot', 'click', 'double_click', 'right_click', 'middle_click', 'mouse_down', 'mouse_up', 'move', 'drag', 'path', 'scroll', 'type', 'key', 'key_down', 'key_up', 'wait', 'batch', 'cursors'] },
-      cursor: str('cursor id, e.g. 1, hand_L, timeline'), button: { type: 'string', enum: ['left', 'right', 'middle'] },
-      x: int(), y: int(), x2: int(), y2: int(), text: str(), keys: str('ctrl+s, g, r, s, shift'), dy: int('+down'), ms: int(),
-      count: int('1-5 shots or N cursors to spawn'), interval_ms: int(),
-      region: { type: 'object', properties: { x: int(), y: int(), w: int(), h: int() } },
-      points: { type: 'array', items: { type: 'object' }, description: 'for path: [{x,y},...]' }, step_ms: int(), hold: { type: 'boolean' },
-      steps: { type: 'array', items: { type: 'object' }, description: 'for batch: [{action,cursor,x,y,...}]' },
-      op: { type: 'string', enum: ['spawn', 'list', 'clear', 'remove', 'overlay'] },
-      items: { type: 'array', items: { type: 'object' }, description: 'for spawn: [{id,x,y},...]' }, enabled: { type: 'boolean' }
+      action: str(), cursor: str(), button: str(),
+      x: int(), y: int(), x2: int(), y2: int(), text: str(), keys: str(), dy: int(), ms: int(),
+      count: int(), interval_ms: int(), rx: int(), ry: int(), rw: int(), rh: int(),
+      points: { type: 'array', items: { type: 'object' } }, step_ms: int(), hold: bool,
+      steps: { type: 'array', items: { type: 'object' } },
+      op: str(), items: { type: 'array', items: { type: 'object' } }, enabled: bool
     }, ['action'])],
-  subagent: [fn('subagent', 'Delegate a subtask to an isolated subagent with a fresh context; returns only its final summary.',
-    { task: str(), role: str(), tools: { type: 'array', items: { type: 'string' }, description: 'files,shell,web,computer' }, max_steps: int() }, ['task'])]
+  subagent: [fn('subagent', 'Subtask in clean ctx',
+    { task: str(), role: str(), tools: { type: 'array', items: { type: 'string' } }, max_steps: int() }, ['task'])]
 };
 
 const SAFE = new Set(['read', 'web_search', 'fetch', 'artifact', 'subagent']);
@@ -118,6 +115,15 @@ function diff(a, b, context = 2) {
 // ───────────────────────── shell
 function killTree(pid) { try { execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {}); } catch (e) { /* ignore */ } }
 
+function cleanShellOut(s) {
+  return String(s || '')
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/[^\n]*\r(?!\n)/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\s+$/, '');
+}
+
 const PRELUDE = "$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;";
 function sh(cwd, args, signal, onOutput, maxOut = 6000) {
   const cmd = String(args.cmd || '');
@@ -135,17 +141,17 @@ function sh(cwd, args, signal, onOutput, maxOut = 6000) {
       clearTimeout(timer); signal && signal.removeEventListener('abort', onAbort);
       resolvePromise(text);
     };
-    const onAbort = () => { killTree(child.pid); finish(clip(out, maxOut) + '\n[interrupted]'); };
+    const onAbort = () => { killTree(child.pid); finish(clip(cleanShellOut(out), maxOut) + '\n[interrupted]'); };
     signal && signal.addEventListener('abort', onAbort);
     if (args.bg) {
-      setTimeout(() => finish(`started in background, pid ${child.pid}\n` + clip(out, Math.min(3000, maxOut))), 4000);
-      child.on('exit', code => finish(`exited early (${code})\n` + clip(out, Math.min(3000, maxOut))));
+      setTimeout(() => finish(`started in background, pid ${child.pid}\n` + clip(cleanShellOut(out), Math.min(2500, maxOut))), 4000);
+      child.on('exit', code => finish(`exited early (${code})\n` + clip(cleanShellOut(out), Math.min(2500, maxOut))));
       child.unref();
       return;
     }
-    timer = setTimeout(() => { killTree(child.pid); finish(clip(out, maxOut) + `\n[timeout after ${timeout / 1000}s]`); }, timeout);
+    timer = setTimeout(() => { killTree(child.pid); finish(clip(cleanShellOut(out), maxOut) + `\n[timeout after ${timeout / 1000}s]`); }, timeout);
     child.on('error', e => finish('error: ' + e.message));
-    child.on('exit', code => finish((code ? `exit ${code}\n` : '') + (clip(out.replace(/\s+$/, ''), maxOut) || '(no output)')));
+    child.on('exit', code => finish((code ? `exit ${code}\n` : '') + (clip(cleanShellOut(out), maxOut) || '(no output)')));
   });
 }
 

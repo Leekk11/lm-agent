@@ -14,18 +14,26 @@ const est = s => Math.ceil((typeof s === 'string' ? s : JSON.stringify(s)).lengt
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const one = (s, n = 90) => { s = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const TOOL_ORDER = ['shell', 'files', 'artifact', 'web', 'computer', 'subagent'];
+const TURBO_SPEC = {
+  shell: 'sh(cmd,timeout,bg)',
+  files: 'read(path,from,to),write(path,content),edit(path,old,new)',
+  artifact: 'artifact(id,title,type:html|markdown|svg|code,lang,content)',
+  web: 'web_search(q),fetch(url,start)',
+  computer: 'computer(action:screenshot|click|double_click|right_click|middle_click|mouse_down|mouse_up|move|drag|path|scroll|type|key|key_down|key_up|wait|batch|cursors,cursor,button,x,y,x2,y2,text,keys,dy,ms,count,rx,ry,rw,rh,points,steps,op,items)',
+  subagent: 'subagent(task,role,tools,max_steps)'
+};
 const SHOT_PLACEHOLDER = '[Screenshot removed from history to save context]';
 const PREFILL_PROFILES = {
-  fast:     { readLines: 160, readChars: 11000, shChars: 4500, fetchChars: 4500, shotWidth: 960,  shotQuality: 62 },
-  balanced: { readLines: 240, readChars: 18000, shChars: 7000, fetchChars: 6500, shotWidth: 1152, shotQuality: 68 },
-  deep:     { readLines: 400, readChars: 30000, shChars: 12000, fetchChars: 10000, shotWidth: 1280, shotQuality: 75 }
+  fast:     { readLines: 90,  readChars: 5000,  shChars: 3000, fetchChars: 3500, shotWidth: 768,  shotQuality: 58 },
+  balanced: { readLines: 180, readChars: 12000, shChars: 6000, fetchChars: 5500, shotWidth: 1024, shotQuality: 65 },
+  deep:     { readLines: 350, readChars: 24000, shChars: 10000, fetchChars: 9000, shotWidth: 1280, shotQuality: 75 }
 };
 const THINK_HINT = {
-  low: 'Reasoning depth (low): think briefly and concisely.',
-  medium: 'Reasoning depth (medium): think step by step before answering.',
-  high: 'Reasoning depth (high): analyze carefully, check edge cases and alternatives before acting.',
-  xhigh: 'Reasoning depth (xhigh): think deeply, break down every subproblem, double-check assumptions and edge cases.',
-  max: 'Reasoning depth (max): reason exhaustively from all angles, test counterexamples, and verify every detail before acting.'
+  low: 'Think briefly in <think>, give a concise answer.',
+  medium: 'Think step by step in <think> before answering.',
+  high: 'Think thoroughly in <think>: analyze alternatives, edge cases, and details.',
+  xhigh: 'Think very deeply in <think>: decompose every part, verify assumptions and edge cases thoroughly.',
+  max: 'Think exhaustively in <think> from all angles, test counterexamples, and verify every detail before answering.'
 };
 function stripThink(s) {
   return String(s == null ? '' : s)
@@ -81,44 +89,102 @@ class Agent {
   clear() { if (this.busy) throw new Error('Агент занят'); this.save(); this.session = this.newSession(); }
   push(item, emit = true) { this.session.ui.push(item); if (emit) this.emit('item', item); }
 
-  // ───────────── prompt
+  // ───────────── prompt & smart tool presets
   cwd() { const c = this.config.cwd; return c && fs.existsSync(c) ? c : os.homedir(); }
-  tools() {
+  activeGroupKeys(override) {
+    if (override) return override;
     const g = this.config.tools || {};
-    return TOOL_ORDER.filter(k => g[k] && T.GROUPS[k]).flatMap(k => T.GROUPS[k]);
+    const p = this.config.toolPreset || 'auto';
+    if (p === 'chat') return [];
+    if (p === 'code') return ['shell', 'files', 'artifact'].filter(k => g[k]);
+    if (p === 'desktop') return ['computer', 'shell'].filter(k => g[k]);
+    return TOOL_ORDER.filter(k => g[k] && T.GROUPS[k]);
   }
-  system() {
+  detectTurnGroups(text, images, files) {
     const g = this.config.tools || {};
-    const date = new Date(this.session && this.session.created ? this.session.created : Date.now()).toISOString().slice(0, 10);
-    let p = `You are LM Agent, a local autonomous assistant on Windows. cwd: ${this.cwd()}. Date: ${date}.\n` +
-      'Be brief. Act with tools instead of explaining; read before editing; verify results.';
-    if (g.artifact) p += ' Use artifact for pages, apps, documents, diagrams.';
-    if (g.computer) p += ' Desktop: screenshot (count=2..5, region for zoom); spawn unlimited named cursors (cursors op=spawn items/count), animate/drag with path, middle_click, key_down/key_up, and batch.';
-    if (g.subagent) p += ' Use subagent to offload noisy exploration or subtasks into a clean context.';
+    const p = this.config.toolPreset || 'auto';
+    if (p !== 'auto') return this.activeGroupKeys();
+    if (this.session.messages.length > 0 && this.session.lastGroups && this.session.lastGroups.length) return this.session.lastGroups;
+    const t = String(text || '').toLowerCase();
+    const hasFile = (files && files.length > 0) || /[\\/.][a-z0-9]{1,5}\b|файл|папк|код|скрипт|проект|ошибк|баг|проверь|напиши|создай|измени|удали|сделай|запусти|команд|терминал|сервер|npm|node|python|git|file|code|fix|run|build|test/i.test(t);
+    const hasWeb = /https?:\/\/|найди|поиск|погугл|сайт|ссылк|интернет|документац|search|web|url|fetch/i.test(t);
+    const hasArt = /страниц|сайт|игр|приложен|дашборд|график|схем|диаграмм|html|svg|артефакт|визуал|artifact|app|page|chart/i.test(t);
+    const hasDesk = (images && images.length > 0) || /экран|скрин|мыш|курсор|клик|нажми|блендер|blender|окн|открой|desktop|screen|click|mouse|window/i.test(t);
+    const need = new Set();
+    if (hasFile) { if (g.files) need.add('files'); if (g.shell) need.add('shell'); }
+    if (hasArt && g.artifact) { need.add('artifact'); if (g.files) need.add('files'); }
+    if (hasWeb && g.web) need.add('web');
+    if (hasDesk && g.computer) { need.add('computer'); if (g.shell) need.add('shell'); }
+    if (!need.size) return []; // pure chat -> 0 tool tokens!
+    if (need.size >= 2 && g.subagent && /сложн|исслед|найди все|разбери|subagent|подробн/i.test(t)) need.add('subagent');
+    return TOOL_ORDER.filter(k => need.has(k));
+  }
+  tools(groupKeys) {
+    if (this.config.turboTools !== false) return [];
+    return this.activeGroupKeys(groupKeys).flatMap(k => T.GROUPS[k] || []);
+  }
+  system(groupKeys, forceNative) {
+    const keys = this.activeGroupKeys(groupKeys);
     const th = String(this.config.thinking || '').toLowerCase();
-    if (THINK_HINT[th]) p += ' ' + THINK_HINT[th];
-    p += " Reply in the user's language.";
+    const thinkingOn = th && th !== 'off' && th !== 'none';
+    if (!keys.length) {
+      const chatSys = { agent: 'LM Agent', rule: thinkingOn ? 'reply_user_lang' : 'brief_reply_user_lang' };
+      if (THINK_HINT[th]) chatSys.think = THINK_HINT[th];
+      return JSON.stringify(chatSys);
+    }
+    const turbo = !forceNative && this.config.turboTools !== false;
+    const set = new Set(keys);
+    const sys = {
+      agent: 'LM Agent',
+      os: 'Win',
+      cwd: this.cwd(),
+      rules: thinkingOn ? ['use_tools', 'read_before_edit', 'verify', 'reply_user_lang'] : ['brief', 'use_tools', 'read_before_edit', 'verify', 'reply_user_lang']
+    };
+    if (turbo) {
+      sys.call = '<tc>{"n":"fn","a":{...}}</tc>';
+      sys.fns = keys.map(k => TURBO_SPEC[k]).filter(Boolean).join(';');
+    }
+    if (set.has('artifact')) sys.artifact = 'for_pages_apps_docs';
+    if (set.has('computer')) sys.desktop = 'screenshot(count,rx,ry,rw,rh);cursors(spawn);path;batch';
+    if (set.has('subagent')) sys.subagent = 'for_noisy_subtasks';
+    if (THINK_HINT[th]) sys.think = THINK_HINT[th];
     for (const name of ['LMAGENT.md', 'AGENTS.md']) {
       const f = path.join(this.cwd(), name);
-      if (fs.existsSync(f)) { try { p += '\n\nProject notes:\n' + T.clip(fs.readFileSync(f, 'utf8'), 3000); } catch (e) { /* ignore */ } break; }
+      if (fs.existsSync(f)) { try { sys.notes = T.clip(fs.readFileSync(f, 'utf8'), 2000); } catch (e) { /* ignore */ } break; }
     }
-    return p;
+    return JSON.stringify(sys);
   }
   overhead() {
     const groups = {};
-    for (const k of Object.keys(T.GROUPS)) groups[k] = est(T.GROUPS[k]);
-    return { system: est(this.system()), tools: est(this.tools()), groups };
+    const turbo = this.config.turboTools !== false;
+    for (const k of Object.keys(T.GROUPS)) groups[k] = turbo ? est(TURBO_SPEC[k] || '') : est(T.GROUPS[k]);
+    const p = this.config.toolPreset || 'auto';
+    const previewKeys = p === 'auto' ? [] : this.activeGroupKeys();
+    const allKeys = TOOL_ORDER.filter(k => (this.config.tools || {})[k]);
+    return {
+      system: est(this.system(previewKeys)),
+      tools: est(this.tools(previewKeys)),
+      fullTools: turbo ? est(this.system(allKeys)) : est(this.system(allKeys, true)) + est(allKeys.flatMap(k => T.GROUPS[k] || [])),
+      groups
+    };
   }
   modelInfo() { return this.models.find(m => m.id === this.config.model) || {}; }
 
   profile() { return PREFILL_PROFILES[this.config.prefillProfile] || PREFILL_PROFILES.fast; }
+  effortForBody() {
+    const th = this.config.thinking;
+    if (!th || th === 'off' || th === 'none') return 'off';
+    if (th === true || th === 'on') return 'on';
+    // Binary-only reasoning models (like Qwen) support 'off' and 'on' explicitly
+    if (/qwen/i.test(this.config.model || '') || this.lm.effortCap[this.config.model] === 'binary') return 'on';
+    return String(th);
+  }
   async warmup() {
     if (this.busy || !this.config.model || !this.config.warmup) return false;
-    const prefix = { system: this.system(), tools: this.tools() };
-    const b = { model: this.config.model, messages: [{ role: 'system', content: prefix.system }], temperature: Number(this.config.temperature), tools: prefix.tools };
-    const th = this.config.thinking;
-    if (!th || th === 'off' || th === 'none') b.reasoning_effort = 'none';
-    else if (th !== true && th !== 'on') b.reasoning_effort = String(th);
+    const keys = this.activeGroupKeys();
+    const b = { model: this.config.model, messages: [{ role: 'system', content: this.system(keys) }], temperature: Number(this.config.temperature), tools: this.tools(keys) };
+    const eff = this.effortForBody();
+    if (eff) b.reasoning_effort = eff;
     return this.lm.warmup(b);
   }
 
@@ -146,10 +212,12 @@ class Agent {
         fullText = fullText ? `${fullText}\n\n${block}` : block;
       }
       const content = images.length ? [{ type: 'text', text: fullText || 'See attached image(s).' }].concat(images.map(url => ({ type: 'image_url', image_url: { url } }))) : fullText;
+      const turnGroups = this.detectTurnGroups(text, images, files);
+      s.lastGroups = turnGroups;
       s.messages.push({ role: 'user', content });
       if (!s.title) s.title = one(text || (files[0] ? files[0].name : 'Изображение'), 60);
       this.push({ t: 'user', text, images: images.length, files: files.map(f => ({ name: f.name, size: f.size })) }, false);
-      await this.loop(ac.signal, actions);
+      await this.loop(ac.signal, actions, turnGroups);
       completed = !ac.signal.aborted;
     } catch (e) {
       if (ac.signal.aborted) this.push({ t: 'note', text: 'Прервано пользователем' });
@@ -189,18 +257,18 @@ class Agent {
       temperature: Number(c.temperature)
     };
     if (Number(c.maxTokens) > 0) b.max_tokens = Number(c.maxTokens);
-    const th = c.thinking;
-    if (!th || th === 'off' || th === 'none') b.reasoning_effort = 'none';
-    else if (th !== true && th !== 'on') b.reasoning_effort = String(th);
+    const eff = this.effortForBody();
+    if (eff) b.reasoning_effort = eff;
     if (tools && tools.length) b.tools = tools;
     return b;
   }
 
-  async loop(signal, actions) {
+  async loop(signal, actions, turnGroups) {
     const s = this.session;
     const maxSteps = Number(this.config.maxSteps) || 40;
+    const turbo = this.config.turboTools !== false;
     // Pin system prompt & tool schemas once per turn so the KV-cache prefix stays byte-identical across steps.
-    const prefix = { system: this.system(), tools: this.tools() };
+    const prefix = { system: this.system(turnGroups), tools: this.tools(turnGroups) };
     let shrunk = false, lastErrSig = '', repeatErr = 0;
     for (let step = 1; step <= maxSteps; step++) {
       this.trimShots(1);
@@ -234,7 +302,14 @@ class Agent {
       if (r.reasoning.trim()) this.push({ t: 'think', text: r.reasoning.slice(-4000) }, false);
       if (cleanContent.trim()) this.push({ t: 'text', text: cleanContent }, false);
       const msg = { role: 'assistant', content: cleanContent };
-      if (r.calls.length) msg.tool_calls = r.calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args || '{}' } }));
+      if (r.calls.length) {
+        if (turbo) {
+          const tcText = r.calls.map(c => `<tc>{"n":${JSON.stringify(c.name)},"a":${c.args || '{}'}} </tc>`).join('');
+          msg.content = (cleanContent ? cleanContent + '\n' : '') + tcText;
+        } else {
+          msg.tool_calls = r.calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args || '{}' } }));
+        }
+      }
       s.messages.push(msg);
       this.partial = '';
 
@@ -243,6 +318,7 @@ class Agent {
         else if (!cleanContent.trim() && !r.reasoning.trim()) this.push({ t: 'note', text: 'Модель вернула пустой ответ' });
         return;
       }
+      const turboResults = [];
       for (const call of r.calls) {
         if (signal.aborted) throw new Error('aborted');
         const res = await this.runTool(call, signal, r.finish === 'length');
@@ -254,10 +330,12 @@ class Agent {
           lastErrSig = sig;
           if (repeatErr >= 2) toolText += '\n[Stop repeating this exact failing call; fix the arguments or try a different approach.]';
         } else { lastErrSig = ''; repeatErr = 0; }
-        s.messages.push({ role: 'tool', tool_call_id: call.id, content: toolText });
+        if (turbo) turboResults.push(`[${call.name}]: ${toolText}`);
+        else s.messages.push({ role: 'tool', tool_call_id: call.id, content: toolText });
         const imgs = res.images && res.images.length ? res.images : (res.image ? [res.image] : []);
         if (imgs.length) {
           const parts = [];
+          if (turbo && turboResults.length) { parts.push({ type: 'text', text: turboResults.splice(0).join('\n') }); }
           imgs.forEach((url, idx) => {
             parts.push({ type: 'text', text: imgs.length > 1 ? `Frame ${idx + 1}/${imgs.length}:` : 'Screenshot:' });
             parts.push({ type: 'image_url', image_url: { url } });
@@ -266,6 +344,7 @@ class Agent {
         }
         if (repeatErr >= 4) { this.push({ t: 'note', text: 'Остановлено: модель 4 раза подряд повторила одну и ту же ошибку' }); return; }
       }
+      if (turbo && turboResults.length) s.messages.push({ role: 'user', content: turboResults.join('\n') });
       this.save();
     }
     this.push({ t: 'note', text: `Достигнут лимит шагов (${maxSteps})` });
@@ -411,7 +490,7 @@ class Agent {
             if (this.modelInfo().vision === false) return { text: 'Current model has no vision; screenshots unavailable.', out: 'модель без зрения' };
             const w = Number(this.config.shotWidth) || prof.shotWidth;
             const reg = a.region && typeof a.region === 'object' ? a.region : {};
-            const cmd = { a: 'screenshot', w, q: prof.shotQuality, count: Math.min(5, Math.max(1, Number(a.count) || 1)), interval_ms: Number(a.interval_ms) || 500, rx: reg.x, ry: reg.y, rw: reg.w, rh: reg.h };
+            const cmd = { a: 'screenshot', w, q: prof.shotQuality, count: Math.min(5, Math.max(1, Number(a.count) || 1)), interval_ms: Number(a.interval_ms) || 500, rx: a.rx != null ? a.rx : reg.x, ry: a.ry != null ? a.ry : reg.y, rw: a.rw != null ? a.rw : reg.w, rh: a.rh != null ? a.rh : reg.h };
             const r = await this.computer.call(cmd, 45000);
             if (!r.ok) throw new Error(r.error);
             const raw = Array.isArray(r.imgs) && r.imgs.length ? r.imgs : [r.img];
@@ -494,7 +573,8 @@ class Agent {
     const allowed = new Set(['files', 'shell', 'web', 'computer']);
     const want = Array.isArray(a.tools) && a.tools.length ? a.tools.filter(k => allowed.has(k) && this.config.tools[k]) : ['files', 'shell', 'web'].filter(k => this.config.tools[k]);
     const tools = TOOL_ORDER.filter(k => want.includes(k)).flatMap(k => T.GROUPS[k]);
-    const sys = `You are a focused subagent${role} on Windows. cwd: ${this.cwd()}.\nComplete the task using tools and return a concise, factual final report with key paths/findings. No fluff.`;
+    const sysObj = { subagent: a.role ? one(a.role, 40) : 'worker', os: 'Win', cwd: this.cwd(), rule: 'concise_factual_report_with_paths' };
+    const sys = JSON.stringify(sysObj);
     const msgs = [{ role: 'user', content: task }];
     const logLine = s => this.emit('tool_out', { id: parentId, d: s + '\n' });
     let lastText = '';
@@ -573,8 +653,12 @@ class Agent {
     const finalText = lastAsst ? stripThink(lastAsst.content) : '';
     const fileList = files && files.length ? `\n[Attached files: ${files.map(f => f.name).join(', ')}]` : '';
     const userContent = (rawUserText || (hasImages ? '[Image]' : '')) + fileList;
-    const actLine = actions && actions.length ? `[Completed actions: ${actions.slice(0, 12).join('; ')}]\n` : '';
-    const asstContent = (actLine + finalText).trim() || '[Done]';
+    let asstContent;
+    if (actions && actions.length) {
+      asstContent = JSON.stringify({ done: actions.slice(0, 10), ans: finalText || 'ok' });
+    } else {
+      asstContent = finalText || '[Done]';
+    }
     ms.splice(from, ms.length - from, { role: 'user', content: userContent.trim() || '[Request]' }, { role: 'assistant', content: asstContent });
   }
 
@@ -688,6 +772,50 @@ class Agent {
     this.push({ t: 'summary', text: summary, before, after: s.stats.last });
     this.save();
     return summary;
+  }
+
+  async benchmark() {
+    if (this.busy) throw new Error('Агент занят');
+    if (!this.config.model) throw new Error('Модель не выбрана');
+    this.busy = true;
+    this.emit('busy', { busy: true });
+    const ac = this.ac = new AbortController();
+    const probe = async (label, sys, tools) => {
+      const b = { model: this.config.model, messages: [{ role: 'system', content: sys }, { role: 'user', content: 'Reply with: OK' }], temperature: 0, max_tokens: 8, reasoning_effort: 'none' };
+      if (tools && tools.length) b.tools = tools;
+      const r = await this.lm.chat(b, {}, ac.signal);
+      const u = r.usage || {};
+      const prompt = u.prompt_tokens || est(b.messages) + est(tools || []);
+      const comp = u.completion_tokens || Math.max(1, Math.round(r.chars / 3.6));
+      const ttft = (r.tFirst || r.tEnd) - r.t0;
+      const genSec = Math.max(0.05, (r.tEnd - (r.tFirst || r.t0)) / 1000);
+      return { label, prompt, ttft, ppTps: prompt / Math.max(0.05, ttft / 1000), genTps: comp / genSec };
+    };
+    try {
+      // Wake up slot so cold-start latency does not skew the benchmark rows
+      await probe('ping', '{"agent":"LM Agent"}', []);
+      const chatRes = await probe('Чат (0 tools)', this.system([], true), []);
+      const allKeys = TOOL_ORDER.filter(k => (this.config.tools || {})[k]);
+      const prevTurbo = this.config.turboTools;
+      this.config.turboTools = true;
+      const turboRes = await probe('Турбо (Zero-Schema)', this.system(allKeys, false), []);
+      this.config.turboTools = prevTurbo;
+      const nativeRes = await probe('Нативные (JSON Schema)', this.system(allKeys, true), allKeys.flatMap(k => T.GROUPS[k] || []));
+      const rows = [chatRes, turboRes, nativeRes];
+      const saved = Math.round((1 - turboRes.prompt / Math.max(1, nativeRes.prompt)) * 100);
+      const md = `**Бенчмарк Prompt Processing (${this.config.model})**\n\n` +
+        '| Режим | Токены входа | TTFT (чтение) | Prompt Proc. | Генерация |\n|---|---|---|---|---|\n' +
+        rows.map(r => `| ${r.label} | ${r.prompt} | ${(r.ttft / 1000).toFixed(2)}с | ${Math.round(r.ppTps)} ток/с | ${r.genTps.toFixed(1)} ток/с |`).join('\n') +
+        `\n\nЭкономия входных токенов в Турбо: **−${saved}%** (${nativeRes.prompt} → ${turboRes.prompt} ток.).`;
+      this.push({ t: 'text', text: md });
+      return rows;
+    } catch (e) {
+      this.push({ t: 'error', text: 'Бенчмарк: ' + e.message });
+      throw e;
+    } finally {
+      this.busy = false;
+      this.emit('busy', { busy: false, session: this.summary() });
+    }
   }
 }
 
