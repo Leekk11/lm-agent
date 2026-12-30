@@ -72,7 +72,7 @@
         const open = i >= lines.length; // still streaming
         i++;
         const code = buf.join('\n');
-        html += `<div class="code${open ? ' open' : ''}"><div class="code-bar"><span>${esc(lang || 'text')}</span><button class="copy" data-copy>копировать</button></div><pre><code>${highlight(code, lang)}</code></pre></div>`;
+        html += `<div class="code${open ? ' open' : ''}"><div class="code-bar"><span>${esc(lang || 'text')}</span><button class="copy" data-copy>копировать</button></div><pre><code>${opts.streaming && open ? esc(code) : highlight(code, lang)}</code></pre></div>`;
         continue;
       }
       if (/^\s*$/.test(line)) { closeLists(); i++; continue; }

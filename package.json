@@ -1,14 +1,15 @@
 {
   "name": "lm-agent",
-  "version": "1.1.0",
+  "version": "1.4.0",
   "private": true,
-  "description": "Minimalist, token-efficient local coding & desktop agent for LM Studio in the spirit of Claude Code.",
+  "description": "Minimalist, token-efficient local & remote AI agent for LM Studio and llama.cpp with Blender 3D control, multi-agent Sandbox, artifacts, and computer use.",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js --open",
-    "serve": "node src/server.js"
+    "serve": "node src/server.js",
+    "test": "node --test"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.3"
   }
 }

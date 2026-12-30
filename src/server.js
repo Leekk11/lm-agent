@@ -5,7 +5,9 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { Agent, DATA, ARTS } = require('./agent');
+const { Agent, DATA, ARTS, PREFILL_PROFILES } = require('./agent');
+const Sandbox = require('./sandbox');
+const { stopShell } = require('./tools');
 
 const PUBLIC = path.join(__dirname, '..', 'public');
 const CONFIG = path.join(DATA, 'config.json');
@@ -15,15 +17,17 @@ const PREFERRED_PORT = 7860;
 fs.mkdirSync(DATA, { recursive: true });
 
 const DEFAULTS = {
-  baseUrl: 'http://127.0.0.1:1234', model: '', cwd: os.homedir(), mode: 'ask',
-  tools: { shell: true, files: true, artifact: true, web: true, computer: false, subagent: true },
-  toolPreset: 'auto', turboTools: true, thinking: 'off', maxTokens: 8192, temperature: 0.3, maxSteps: 40, shotWidth: 768,
+  sandbox: Sandbox.settings(),
+  baseUrl: 'http://127.0.0.1:1234', apiKey: '', model: '', cwd: os.homedir(), mode: 'ask',
+  tools: { shell: true, files: true, artifact: true, web: true, computer: false, blender: true, subagent: true },
+  toolPreset: 'auto', turboTools: 'auto', thinking: 'auto', moeFastSteps: false, maxTokens: 8192, temperature: 0.3, maxSteps: 40, shotWidth: 768,
   forgetSteps: true, prefillProfile: 'fast', warmup: true, recent: []
 };
-const THINK_LEVELS = new Set(['off', 'on', 'low', 'medium', 'high', 'xhigh', 'max']);
-const normThink = v => (v === true || v === 'вкл') ? 'on' : (!v || v === 'none' || v === 'выкл') ? 'off' : (THINK_LEVELS.has(String(v).toLowerCase()) ? String(v).toLowerCase() : 'off');
+const THINK_LEVELS = new Set(['auto', 'off', 'none', 'on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const normThink = v => (v === true || v === 'вкл') ? 'on' : (!v || v === 'выкл') ? 'off' : (THINK_LEVELS.has(String(v).toLowerCase()) ? String(v).toLowerCase() : 'off');
 let config = Object.assign({}, DEFAULTS);
 try { const saved = JSON.parse(fs.readFileSync(CONFIG, 'utf8')); config = Object.assign(config, saved, { tools: Object.assign({}, DEFAULTS.tools, saved.tools), thinking: normThink(saved.thinking) }); } catch (e) { /* first run */ }
+if (config.sandbox?.scope === 'full') config.sandbox = {...config.sandbox,scope:'computer',internet:false};
 const saveConfig = () => fs.writeFileSync(CONFIG, JSON.stringify(config, null, 2));
 
 // ───────────── events
@@ -32,29 +36,42 @@ function broadcast(type, data) {
   const chunk = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) res.write(chunk);
 }
-const agent = new Agent(config, broadcast);
+const agent = new Agent(config, broadcast, saveConfig);
 
 function state() {
   const s = agent.session;
   return {
-    config, models: agent.models, overhead: agent.overhead(), busy: agent.busy,
+    config, models: agent.models, overhead: agent.overhead(), busy: agent.busy, approval: agent.approval,
     session: { id: s.id, title: s.title, ui: s.ui, artifacts: s.artifacts, stats: s.stats },
     ctx: agent.ctxCache[config.model] || null, home: os.homedir()
   };
 }
-async function refreshModels() {
-  try {
-    agent.models = await agent.lm.models();
-    for (const m of agent.models) if (m.ctx) agent.ctxCache[m.id] = m.ctx;
-    if (!config.model || !agent.models.some(m => m.id === config.model)) {
-      const pick = agent.models.find(m => m.loaded) || agent.models[0];
-      if (pick) { config.model = pick.id; saveConfig(); }
-    }
-    broadcast('models', { models: agent.models, model: config.model, ctx: agent.ctxCache[config.model] || null, online: true });
-  } catch (e) {
-    broadcast('models', { models: agent.models, model: config.model, online: false, error: e.message });
-  }
-  return agent.models;
+let refreshing;
+function refreshModels() {
+  if (refreshing) return refreshing;
+  const base = config.baseUrl;
+  const lm = agent.lm;
+  refreshing = (async () => {
+    try {
+      const models = await lm.models();
+      if (config.baseUrl !== base || agent.busy) return agent.models;
+      agent.models = models;
+      agent.ctxCache = Object.create(null);
+      for (const m of models) if (m.ctx) agent.ctxCache[m.id] = m.ctx;
+      if (!models.some(m => m.id === config.model)) {
+        const pick = models.find(m => m.key === config.model) || models.find(m => m.loaded) || models[0];
+        if (pick) { config.model = pick.id; saveConfig(); }
+      }
+      const snapped = agent.snapThinkingToModel();
+      if (snapped) saveConfig();
+      broadcast('models', { models, model: config.model, ctx: agent.ctxCache[config.model] || null, online: true, overhead: agent.overhead() });
+      if (snapped) broadcast('config', { config, overhead: agent.overhead(), ctx: agent.ctxCache[config.model] || null });
+    } catch (e) {
+      broadcast('models', { models: agent.models, model: config.model, online: false, error: e.message });
+    } finally { refreshing = null; }
+    return agent.models;
+  })();
+  return refreshing;
 }
 
 // ───────────── helpers
@@ -75,16 +92,6 @@ function serveFile(res, file, extraHeaders) {
     res.end(data);
   });
 }
-function ps(script) {
-  return new Promise(resolve => {
-    const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8;' + script], { windowsHide: true });
-    let out = '';
-    p.stdout.on('data', d => { out += d.toString('utf8'); });
-    p.on('exit', () => resolve(out.trim()));
-    p.on('error', () => resolve(''));
-  });
-}
-const psq = s => "'" + String(s).replace(/'/g, "''") + "'";
 function setCwd(dir) {
   if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error('Папка не найдена: ' + dir);
   config.cwd = path.resolve(dir);
@@ -93,7 +100,7 @@ function setCwd(dir) {
   broadcast('config', { config, overhead: agent.overhead() });
 }
 
-const ALLOWED = ['baseUrl', 'model', 'mode', 'tools', 'toolPreset', 'turboTools', 'thinking', 'maxTokens', 'temperature', 'maxSteps', 'shotWidth', 'forgetSteps', 'prefillProfile', 'warmup'];
+const ALLOWED = ['sandbox', 'baseUrl', 'apiKey', 'model', 'mode', 'tools', 'toolPreset', 'turboTools', 'thinking', 'moeFastSteps', 'maxTokens', 'temperature', 'maxSteps', 'shotWidth', 'forgetSteps', 'prefillProfile', 'warmup'];
 
 // ───────────── server
 let token = crypto.randomBytes(18).toString('hex');
@@ -131,22 +138,82 @@ async function handle(req, res) {
 
   try {
     const b = req.method === 'POST' ? await body(req) : {};
+    if (agent.busy && ['/api/new','/api/load','/api/delete','/api/compact','/api/bench','/api/pick-folder'].includes(p))
+      return send(res, 409, { error: 'Дождись завершения задачи или нажми Esc' });
     switch (p) {
       case '/api/state': return send(res, 200, state());
       case '/api/models': return send(res, 200, { models: await refreshModels(), model: config.model });
       case '/api/config': {
+        if (agent.busy && (config.mode === 'sandbox' || b.mode === 'sandbox' || Object.keys(b).some(k => k !== 'mode'))) return send(res, 409, { error: 'Для смены настроек заверши задачу' });
+        if ('mode' in b && !['ask','auto','edits','sandbox'].includes(b.mode)) throw new Error('Неизвестный режим');
+        if ('sandbox' in b) {
+          const merged = {...config.sandbox,...b.sandbox};
+          if (b.sandbox?.effort !== undefined && b.sandbox.effort !== config.sandbox.effort && b.sandbox.rounds == null)
+            delete merged.rounds;
+          b.sandbox = Sandbox.settings(merged);
+        }
+        if ('thinking' in b && (b.mode || config.mode) === 'sandbox') {
+          b.sandbox = Sandbox.settings({...(b.sandbox || config.sandbox),effort:b.thinking,
+            rounds:b.sandbox?.rounds ?? (b.thinking === 'persistent' ? 10000 : 12)});
+          delete b.thinking;
+        }
+        if (b.sandbox?.scope === 'full' && config.sandbox.scope !== 'full' &&
+            (b.mode !== 'sandbox' || b.confirmFull !== true)) throw Error('Подтверди риск полного доступа');
+        if (b.mode && b.mode !== 'sandbox' && (b.sandbox || config.sandbox).scope === 'full')
+          b.sandbox = {...(b.sandbox || config.sandbox),scope:'computer',internet:false};
+        if ((b.mode || config.mode) === 'sandbox') {
+          Sandbox.workspace(b.cwd ?? config.cwd,b.sandbox || config.sandbox,DATA);
+        }
+        if ('cwd' in b && (!b.cwd || !fs.statSync(b.cwd).isDirectory())) throw Error('Выбери рабочую папку');
+        if ('toolPreset' in b && !['auto','chat','code','desktop','custom'].includes(b.toolPreset)) throw new Error('Неизвестный пресет');
+        if ('turboTools' in b && ![true, false, 'auto'].includes(b.turboTools)) throw new Error('Неизвестный формат инструментов');
+        for (const [k,min,max] of [['maxTokens',0,1048576],['maxSteps',1,200],['temperature',0,2],['shotWidth',320,1920]]) {
+          if (k in b && (!Number.isFinite(b[k]) || b[k] < min || b[k] > max || (k !== 'temperature' && !Number.isInteger(b[k]))))
+            throw new Error(`${k} от ${min} до ${max}`);
+        }
+        if ('baseUrl' in b && !/^https?:$/.test(new URL(b.baseUrl).protocol)) throw new Error('Укажи адрес сервера HTTP(S)');
+        if ('apiKey' in b) b.apiKey = String(b.apiKey ?? '').trim();
+        if (!agent.busy) agent.cancelScheduledWarmup();
+        if (('baseUrl' in b && b.baseUrl !== config.baseUrl) || ('apiKey' in b && b.apiKey !== config.apiKey)) {
+          if (refreshing) await refreshing;
+          if (agent.busy) throw Error('Агент занят');
+          agent.lm.reset();
+          agent.models = [];
+          agent.ctxCache = Object.create(null);
+        }
         for (const k of ALLOWED) if (k in b) config[k] = k === 'tools' ? Object.assign({}, config.tools, b.tools) : k === 'thinking' ? normThink(b[k]) : b[k];
+        if ('thinking' in b && !('model' in b)) {
+          const eff = agent.supportedEfforts();
+          if (eff && eff.length === 0 && config.thinking !== 'off') {
+            config.thinking = 'off';
+            throw new Error('Эта модель не поддерживает размышления');
+          }
+          if (eff && eff.length > 0 && !eff.includes(config.thinking)) {
+            agent.snapThinkingToModel();
+            throw new Error('Модель поддерживает только уровни: ' + eff.join(', '));
+          }
+        } else if ('model' in b) {
+          agent.snapThinkingToModel();
+        }
+        if ('prefillProfile' in b && !('shotWidth' in b) && PREFILL_PROFILES[config.prefillProfile]) {
+          config.shotWidth = PREFILL_PROFILES[config.prefillProfile].shotWidth;
+        }
         if ('cwd' in b) setCwd(b.cwd);
         saveConfig();
         broadcast('config', { config, overhead: agent.overhead(), ctx: agent.ctxCache[config.model] || null });
-        if (config.warmup && ('model' in b || 'tools' in b || 'thinking' in b || 'warmup' in b)) agent.warmup().catch(() => {});
+        if (config.warmup && ('model' in b || 'tools' in b || 'toolPreset' in b || 'turboTools' in b || 'thinking' in b || 'warmup' in b)) {
+          agent.schedulePostTurnWarmup();
+        }
+        if ('baseUrl' in b || 'apiKey' in b) refreshModels();
         return send(res, 200, { ok: true });
       }
-      case '/api/warmup': return send(res, 200, { ok: await agent.warmup() });
+      case '/api/warmup': return send(res, 200, { ok: await agent.warmup(true, true) });
       case '/api/bench': return send(res, 200, { rows: await agent.benchmark() });
       case '/api/send':
         if (agent.busy) return send(res, 409, { error: 'Агент занят' });
-        agent.send(String(b.text || ''), b.images, b.files);
+        if (refreshing && !agent.models.length && !/^\/search\s/i.test(b.text)) await refreshing;
+        if (agent.busy) return send(res, 409, { error: 'Агент занят' });
+        agent.send(String(b.text || ''), Array.isArray(b.images) ? b.images : [], b.files);
         return send(res, 200, { ok: true });
       case '/api/stop': agent.stop(); return send(res, 200, { ok: true });
       case '/api/approve': agent.approve(b.id, b.decision); return send(res, 200, { ok: true });
@@ -156,9 +223,13 @@ async function handle(req, res) {
       case '/api/load': agent.save(); agent.load(b.id); broadcast('session', state().session); return send(res, 200, { ok: true });
       case '/api/delete': agent.remove(b.id); broadcast('session', state().session); return send(res, 200, { sessions: agent.list() });
       case '/api/pick-folder': {
-        const dir = await ps(`Add-Type -AssemblyName System.Windows.Forms;$f=New-Object System.Windows.Forms.FolderBrowserDialog;$f.SelectedPath=${psq(config.cwd)};$f.ShowNewFolderButton=$true;$o=New-Object System.Windows.Forms.Form;$o.TopMost=$true;if($f.ShowDialog($o) -eq 'OK'){$f.SelectedPath}`);
-        if (dir) setCwd(dir);
-        return send(res, 200, { cwd: config.cwd });
+        const dir = String(b.path || config.cwd).trim();
+        if (!path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) throw Error('Введи полный локальный путь');
+        const cwd = path.resolve(dir);
+        const entries = await fs.promises.readdir(cwd,{withFileTypes:true});
+        const folders = entries.filter(d=>d.isDirectory() && !d.isSymbolicLink())
+          .map(d=>({name:d.name,path:path.join(cwd,d.name)})).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
+        return send(res,200,{cwd,parent:path.dirname(cwd),folders});
       }
       case '/api/artifact/save': {
         const a = agent.session.artifacts[b.id];
@@ -207,7 +278,7 @@ function scheduleExit() {
   exitTimer = setTimeout(() => {
     if (clients.size) return;
     if (agent.busy) return scheduleExit();
-    agent.save(); agent.computer.stop();
+    agent.save(); agent.computer.stop(); stopShell();
     try { fs.unlinkSync(RUN); } catch (e) { /* ignore */ }
     process.exit(0);
   }, 25000);
@@ -230,7 +301,7 @@ async function existing() {
   try { port = await listen(PREFERRED_PORT); } catch (e) { port = await listen(0); }
   fs.writeFileSync(RUN, JSON.stringify({ port, token, pid: process.pid }));
   console.log(`LM Agent → http://127.0.0.1:${port}/?t=${token}`);
-  refreshModels();
+  refreshModels().then(() => { if (agent.modelInfo().loaded) agent.schedulePostTurnWarmup(); });
   setInterval(() => { if (!agent.busy) refreshModels(); }, 30000);
   if (OPEN) { openWindow(port, token); scheduleExit(); }
 })();

@@ -6,8 +6,8 @@
   const TOKEN = params.get('t') || sessionStorage.getItem('lm-token') || '';
   if (TOKEN) { sessionStorage.setItem('lm-token', TOKEN); history.replaceState(null, '', '/'); }
 
-  const api = async (path, body) => {
-    const r = await fetch('/api/' + path, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', 'x-token': TOKEN }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const api = async (path, body, signal) => {
+    const r = await fetch('/api/' + path, { signal, method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', 'x-token': TOKEN }, body: body === undefined ? undefined : JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
     return j;
@@ -39,7 +39,7 @@
       <li>Попроси сделать страницу, игру или схему — она откроется как артефакт справа</li>
       <li>Агент читает и правит файлы в рабочей папке, запускает команды PowerShell</li>
       <li>Включи <code>/tools computer</code>, чтобы агент видел экран и управлял мышью (нужна vision-модель)</li>
-      <li>Вставь картинку через Ctrl+V — модель её увидит</li></ol>`;
+      <li><code>/search запрос</code> — поиск со ссылками без ожидания модели</li></ol>`;
     return [w, tips];
   }
 
@@ -119,6 +119,19 @@
         out.appendChild(more);
       }
     }
+    if (it.sources?.length) {
+      const list = el('div', 'sources');
+      it.sources.forEach((s, i) => {
+        if (!/^https?:\/\//i.test(s.url)) return;
+        const link = el('a', 'source');
+        link.href = s.url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+        link.append(el('small', '', esc(`${i+1} · ${s.host} · ${s.provider}${s.date ? ' · ' + s.date : ''}`)));
+        link.append(el('strong', '', esc(s.title)));
+        if (s.snippet) link.append(el('span', '', esc(s.snippet)));
+        list.append(link);
+      });
+      out.append(list);
+    }
     if (it.diff) out.insertAdjacentHTML('beforeend', diffHtml(it.diff));
     const shots = it.images && it.images.length ? it.images : (it.image ? [it.image] : []);
     if (shots.length) {
@@ -138,6 +151,15 @@
 
   function renderItem(it) {
     switch (it.t) {
+      case 'sandbox': {
+        const node = el('article','team-chat');
+        const head = el('b'), meta = el('small'), body = el('div');
+        head.textContent = it.member;
+        meta.textContent = 'Раунд ' + it.round + ' · ' + it.phase;
+        body.textContent = it.text;
+        node.append(head,meta,body);
+        return add(node);
+      }
       case 'user': return add(userNode(it.text, it.images, it.files));
       case 'text': return add(textNode(it.text));
       case 'think': return add(thinkNode(it.text));
@@ -150,11 +172,14 @@
 
   function renderSession(sess) {
     S.session = sess;
+    S.last = null; updateStats();
     log.innerHTML = '';
     cur = { text: null, think: null };
     if (!sess.ui.length) welcome().forEach(n => log.appendChild(n));
     stick = true;
+    stick = false;
     sess.ui.forEach(renderItem);
+    stick = true;
     S.artifacts = sess.artifacts || {};
     S.artOrder = Object.keys(S.artifacts);
     S.artCur = null;
@@ -165,20 +190,22 @@
 
   // ───────────────────────── live streaming state
   let cur = { text: null, think: null };
-  let raf = 0;
+  let drawTimer;
   function scheduleRender() {
-    if (raf) return;
-    raf = requestAnimationFrame(() => {
-      raf = 0;
-      if (cur.text) cur.text.node.querySelector('.md').innerHTML = MD.render(cur.text.buf);
-      if (cur.think) cur.think.node.querySelector('pre').textContent = cur.think.buf;
+    if (drawTimer) return;
+    drawTimer = setTimeout(() => {
+      drawTimer = null;
+      if (cur.text) cur.text.node.querySelector('.md').innerHTML = MD.render(cur.text.buf, { streaming: true });
+      if (cur.think) cur.think.node.querySelector('pre').textContent = cur.think.buf.slice(-6000);
       follow();
-    });
+    }, cur.text?.buf.length > 5000 ? 140 : 55);
   }
   function closeBlocks() {
+    clearTimeout(drawTimer); drawTimer = null;
     if (cur.text) { cur.text.node.classList.remove('streaming'); cur.text.node.querySelector('.md').innerHTML = MD.render(cur.text.buf); }
     if (cur.think) {
       const n = cur.think.node;
+      n.querySelector('pre').textContent = cur.think.buf;
       const tok = Math.max(1, Math.round(cur.think.buf.length / 3.6));
       n.classList.remove('live');
       n.querySelector('summary').textContent = `Размышление · ~${fmt(tok)} ток. · ${((Date.now() - cur.think.t0) / 1000).toFixed(1)}с`;
@@ -189,8 +216,9 @@
   // ───────────────────────── spinner
   const GLYPHS = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
   const VERBS = ['Размышляю', 'Колдую', 'Соображаю', 'Шуршу', 'Вычисляю', 'Мастерю', 'Химичу', 'Кумекаю', 'Варю', 'Плету', 'Настраиваю', 'Творю', 'Прикидываю', 'Ворожу'];
-  const sp = { t0: 0, timer: 0, gi: 0, phase: '', tokens: 0, verb: '' };
+  const sp = { t0: 0, step: 0, stepStart: 0, timer: 0, gi: 0, phase: '', tokens: 0, verb: '' };
   function spinStart() {
+    sp.step = 0;
     sp.t0 = Date.now(); sp.tokens = 0; sp.verb = VERBS[Math.floor(Math.random() * VERBS.length)];
     sp.phase = sp.verb + '…';
     $('spinner').hidden = false;
@@ -202,8 +230,10 @@
     sp.gi = (sp.gi + 1) % GLYPHS.length;
     $('sp-glyph').textContent = GLYPHS[sp.gi];
     $('sp-verb').textContent = sp.phase;
-    const s = Math.floor((Date.now() - sp.t0) / 1000);
-    $('sp-meta').textContent = `(${s}с${sp.tokens ? ' · ↓ ' + fmt(sp.tokens) + ' ток.' : ''} · esc — прервать)`;
+    const now = Date.now(), total = Math.floor((now - sp.t0) / 1000);
+    const elapsed = sp.step ? `шаг ${sp.step} · ${Math.floor((now - sp.stepStart) / 1000)} с` : `${total} с`;
+    const extra = sp.step > 1 ? ` · всего ${total} с` : '';
+    $('sp-meta').textContent = `(${elapsed}${extra}${sp.tokens ? ' · ↓ ' + fmt(sp.tokens) + ' ток.' : ''} · esc — прервать)`;
   }
   function spinStop() { clearInterval(sp.timer); $('spinner').hidden = true; }
   const phase = p => { sp.phase = p; };
@@ -217,14 +247,20 @@
       S.config = st.config; S.models = st.models; S.overhead = st.overhead; S.ctx = st.ctx; S.home = st.home;
       renderSession(st.session);
       setBusy(st.busy);
+      if (st.approval) showApprove(st.approval);
       updateHeader(); updateHints(); renderModels();
       if (!S.models.length) api('models').catch(() => {});
     });
     on('config', d => { S.config = d.config; if (d.overhead) S.overhead = d.overhead; if ('ctx' in d) S.ctx = d.ctx; updateHeader(); updateHints(); if (!$('settings').hidden) renderSettings(); });
-    on('models', d => { S.models = d.models; S.config.model = d.model; S.online = d.online; if (d.ctx) S.ctx = d.ctx; renderModels(); updateHeader(); updateHints(); });
+    on('models', d => { S.models = d.models; S.config.model = d.model; S.online = d.online; if ('ctx' in d) S.ctx = d.ctx; if (d.overhead) S.overhead = d.overhead; renderModels(); updateHeader(); updateHints(); if (!$('settings').hidden) renderSettings(); });
     on('session', sess => { renderSession(sess); });
-    on('busy', d => { setBusy(d.busy); if (!d.busy && d.session) { S.ctx = d.session.ctx || S.ctx; } });
-    on('step', d => { closeBlocks(); phase(sp.verb + '…'); });
+    on('busy', d => { setBusy(d.busy); if (!d.busy && d.session) { if (d.overhead) S.overhead = d.overhead; S.ctx = d.session.ctx; if (S.last) S.last.last = d.session.stats.last; updateStats(); } });
+    on('step', d => {
+      closeBlocks();
+      sp.step = d.step; sp.stepStart = Date.now(); sp.tokens = 0;
+      const delta = d.addedEst > 0 ? ` · результаты ≈${fmt(d.addedEst)} ток.` : '';
+      phase(`Жду модель · контекст ≈${fmt(d.promptEst)} ток.${delta}…`);
+    });
     on('think', d => {
       if (!cur.think) { cur.think = { buf: '', node: add(thinkNode('', true)), t0: Date.now() }; }
       cur.think.buf += d.d; sp.tokens += d.d.length / 3.6; phase('Размышляю…'); scheduleRender();
@@ -247,7 +283,7 @@
       const res = m.querySelector('.res'); res.hidden = false;
       let pre = res.querySelector('pre');
       if (!pre) { pre = el('pre'); res.querySelector('.out').appendChild(pre); }
-      pre.textContent = (pre.textContent + d.d).split('\n').slice(-5).join('\n');
+      pre.textContent = (pre.textContent.slice(-3000) + d.d.slice(-3000)).split('\n').slice(-5).join('\n');
       follow();
     });
     on('tool_end', it => { const m = log.querySelector(`.tool[data-id="${CSS.escape(it.id)}"]`); if (m) finishTool(m, it); hideApprove(it.id); follow(); phase(sp.verb + '…'); });
@@ -258,21 +294,29 @@
       sp.tokens = 0;
       updateStats();
     });
-    on('item', it => { closeBlocks(); renderItem(it); });
+    on('item', it => {
+      closeBlocks();
+      renderItem(it);
+      if (S.config.mode === 'sandbox' && log.childElementCount > 800) {
+        while (log.childElementCount > 700) log.firstElementChild.remove();
+      }
+    });
     on('status', d => phase(d.text));
     es.onerror = () => { $('led').className = 'led off'; };
     es.onopen = () => { if (S.online !== false) $('led').className = 'led on'; };
   }
-  const toolTitle = n => ({ sh: 'команду', write: 'файл', edit: 'правку', artifact: 'артефакт', read: 'чтение', computer: 'действие', web_search: 'поиск', fetch: 'запрос', subagent: 'субагента' }[n] || n || 'инструмент');
+  const toolTitle = n => ({ sh: 'команду', write: 'файл', edit: 'правку', artifact: 'артефакт', read: 'чтение', computer: 'действие', blender: 'Blender', web_search: 'поиск', fetch: 'запрос', subagent: 'субагента' }[n] || n || 'инструмент');
 
   function setBusy(b) {
     const was = S.busy;
     S.busy = b;
+    $('force-stop').hidden = !b;
+    $('btn-sandbox').disabled = b;
     document.getElementById('app').classList.toggle('busy', b);
     if (b && !was) spinStart();
     if (!b) {
       spinStop(); closeBlocks();
-      $('approve').hidden = true;
+      $('approve').hidden = true; appr = null;
       if (S.queue.length) { const q = S.queue.shift(); renderQueue(); setTimeout(() => submit(q.text, q.images, q.files), 150); }
     }
   }
@@ -281,8 +325,10 @@
     const u = S.last;
     const parts = [];
     if (u) {
-      parts.push(`<b>${u.tps.toFixed(1)}</b> ток/с`);
-      parts.push(`TTFT ${(u.ttft / 1000).toFixed(1)}с${u.ppTps ? ' · pp ' + fmt(u.ppTps) + '/с' : ''}`);
+      if (u.tps != null) parts.push(`<b>${u.tps.toFixed(1)}</b> ток/с`);
+      const cacheStr = (typeof u.cached === 'number' && u.cached >= 0 && u.cached <= u.prompt && u.prompt > 0)
+        ? ` · кэш ${Math.round(u.cached / u.prompt * 100)}% · ввод ${fmt(u.prompt - u.cached)} ток.` : '';
+      parts.push(`TTFT ${(u.ttft / 1000).toFixed(1)}с${u.ppTps ? ' · pp ' + fmt(u.ppTps) + '/с' : ''}${cacheStr}`);
       parts.push(`ctx <b>${fmt(u.last)}</b>${S.ctx ? '/' + fmt(S.ctx) : ''}`);
     } else if (S.overhead.system != null) {
       parts.push(`базовый промпт ≈ <b>${fmt(S.overhead.system + S.overhead.tools)}</b> ток.`);
@@ -302,19 +348,51 @@
     $('model-text').textContent = S.config.model || 'выбери модель';
     $('led').className = 'led ' + (S.online === false ? 'off' : S.models.length ? 'on' : '');
   }
-  const MODES = { ask: ['? спрашивать разрешение', ''], edits: ['⏵⏵ авто-правки файлов', 'hot'], auto: ['⏵⏵⏵ полный автопилот', 'danger'] };
+  const MODES = { sandbox: ['Sandbox','hot'], ask: ['? спрашивать разрешение', ''], edits: ['⏵⏵ авто-правки файлов', 'hot'], auto: ['⏵⏵⏵ полный автопилот', 'danger'] };
   const PRESETS = ['auto', 'chat', 'code', 'desktop', 'custom'];
   const PRESET_LABEL = { auto: '⚡ авто-набор', chat: '💬 чат (0т)', code: '⌨ код', desktop: '🖱 экран', custom: '⚙ всё' };
-  const THINK_LEVELS = ['off', 'on', 'low', 'medium', 'high', 'xhigh', 'max'];
-  const THINK_LABEL = { off: 'выкл', on: 'вкл', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
-  const thinkVal = v => (v === true || v === 'вкл') ? 'on' : (!v || v === 'none' || v === 'выкл') ? 'off' : (THINK_LEVELS.includes(String(v).toLowerCase()) ? String(v).toLowerCase() : 'off');
+  const THINK_LEVELS = ['auto', 'off', 'on', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const THINK_LABEL = { auto: 'авто', off: 'выкл', none: 'выкл', on: 'вкл', minimal: 'min', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+  const activeModel = () => S.models.find(x => x.id === S.config.model) || null;
+  function allowedThinkLevels() {
+    const m = activeModel();
+    if (Array.isArray(m?.efforts)) return m.efforts.length ? m.efforts.slice() : [];
+    return THINK_LEVELS.slice();
+  }
+  function thinkVal(v) {
+    const allowed = allowedThinkLevels();
+    if (!allowed.length) return 'off';
+    const raw = (v === true || v === 'вкл') ? 'on' : (!v || v === 'выкл') ? 'off' : String(v).toLowerCase();
+    if (allowed.includes(raw)) return raw;
+    if (raw === 'off' || raw === 'none') {
+      if (allowed.includes('off')) return 'off';
+      if (allowed.includes('none')) return 'none';
+      return allowed.includes('minimal') ? 'minimal' : allowed.includes('low') ? 'low' : allowed[0];
+    }
+    if (raw === 'on' || raw === 'auto') {
+      for (const c of ['medium', 'low', 'high', 'on']) if (allowed.includes(c)) return c;
+      return allowed[0];
+    }
+    const ladder = ['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'on'];
+    const idx = ladder.indexOf(raw);
+    if (idx >= 0) {
+      for (let i = idx; i < ladder.length; i++) if (allowed.includes(ladder[i])) return ladder[i];
+      for (let i = idx - 1; i >= 0; i--) if (allowed.includes(ladder[i])) return ladder[i];
+    }
+    return allowed[0];
+  }
   function setThink(lvl) {
+    const allowed = allowedThinkLevels();
+    if (!allowed.length) { toast('Эта модель не поддерживает размышления'); return; }
     const v = thinkVal(lvl);
     S.config.thinking = v; updateHints(); setConfig({ thinking: v });
   }
   function cycleThink() {
+    const allowed = allowedThinkLevels();
+    if (!allowed.length) { toast('Эта модель не поддерживает размышления'); return; }
     const cur = thinkVal(S.config.thinking);
-    setThink(THINK_LEVELS[(THINK_LEVELS.indexOf(cur) + 1) % THINK_LEVELS.length]);
+    const idx = allowed.indexOf(cur);
+    setThink(allowed[(idx + 1) % allowed.length]);
   }
   function cyclePreset() {
     const cur = S.config.toolPreset || 'auto';
@@ -325,24 +403,191 @@
   function updateHints() {
     const [t, c] = MODES[S.config.mode] || MODES.ask;
     $('mode').textContent = t; $('mode').className = 'mode ' + c;
+    const team = S.config.mode === 'sandbox';
+    $('btn-sandbox').classList.toggle('active',team);
+    if (team) {
+      const cfg = S.config.sandbox;
+      $('mode').textContent = 'Sandbox ×' + cfg.count;
+      $('preset').textContent = (cfg.scope === 'folder' ? 'Папка' : cfg.scope === 'full' ? '⚠ Полный доступ' : 'Весь ПК') + (cfg.internet ? ' + веб' : ' · офлайн');
+      $('preset').className = 'mode ' + (cfg.scope !== 'folder' ? 'danger' : 'hot');
+      $('think').textContent = cfg.effort + ' · до ' + cfg.rounds;
+      $('think').title = 'Изменить параметры команды';
+      $('think').className = 'mode hot';
+      updateStats();
+      return;
+    }
     const pr = S.config.toolPreset || 'auto';
     $('preset').textContent = PRESET_LABEL[pr] || PRESET_LABEL.auto;
     $('preset').className = 'mode' + (pr === 'chat' || pr === 'auto' ? ' hot' : '');
-    const th = thinkVal(S.config.thinking);
-    $('think').textContent = '✻ размышления: ' + THINK_LABEL[th];
-    $('think').title = 'Клик — переключить степень размышлений (low–max добавляют короткую инструкцию глубины в промпт)';
-    $('think').className = 'mode' + (th === 'off' ? '' : (th === 'xhigh' || th === 'max') ? ' max' : ' hot');
+    const allowed = allowedThinkLevels();
+    const modelEff = activeModel()?.efforts;
+    if (!allowed.length) {
+      $('think').textContent = '✻ размышления: нет';
+      $('think').title = 'Текущая модель не поддерживает размышления';
+      $('think').className = 'mode';
+    } else {
+      const th = thinkVal(S.config.thinking);
+      $('think').textContent = '✻ размышления: ' + (THINK_LABEL[th] || th);
+      $('think').title = Array.isArray(modelEff)
+        ? 'Уровни этой модели: ' + allowed.join(' · ') + ' (клик — переключить)'
+        : 'Уровень размышлений (клик — переключить; уточнится по ответу модели)';
+      $('think').className = 'mode' + (th === 'off' || th === 'none' ? '' : (th === 'xhigh' || th === 'max') ? ' max' : ' hot');
+    }
     updateStats();
   }
-  const setConfig = patch => api('config', patch).catch(e => toast(e.message));
+  const setConfig = patch => api('config', patch).catch(async e => {
+    toast(e.message);
+    const st = await api('state');
+    S.config = st.config; S.ctx = st.ctx;
+    updateHeader(); updateHints(); renderModels();
+    if (!$('settings').hidden) renderSettings();
+  });
   function cycleMode() {
-    const order = ['ask', 'edits', 'auto'];
+    if (S.busy && S.config.mode === 'sandbox') return;
+    const order = ['ask', 'edits', 'auto', 'sandbox'];
     const next = order[(order.indexOf(S.config.mode) + 1) % order.length];
+    if (next === 'sandbox') return openTeam();
     S.config.mode = next; updateHints(); setConfig({ mode: next });
   }
   $('mode').onclick = cycleMode;
-  $('preset').onclick = cyclePreset;
-  $('think').onclick = cycleThink;
+  $('preset').onclick = () => S.config.mode === 'sandbox' ? openTeam() : cyclePreset();
+  $('think').onclick = () => S.config.mode === 'sandbox' ? openTeam() : cycleThink();
+
+  const teamDialog = $('team-dialog');
+  for (let i=2;i<=8;i++) $('team-count').add(new Option(String(i),String(i)));
+  function teamFields() {
+    [...$('team-list').children].forEach((row,i)=>row.hidden = i >= +$('team-count').value);
+    $('team-explain').textContent = $('team-effort').value === 'persistent'
+      ? 'Короткие шаги low. После согласия всех участников идут две проверки. При правке цикл начинается заново. Стоп или Esc прерывает работу.'
+      : 'Раунд — по одному ходу каждого участника. Команда останавливается по общему согласию или по лимиту.';
+  }
+  function openTeam() {
+    if (S.busy) return toast('Сначала останови текущую задачу');
+    const cfg = S.config.sandbox;
+    if (!cfg) return toast('Дождись подключения к серверу');
+    $('team-count').value = cfg.count;
+    $('team-effort').value = cfg.effort;
+    $('team-rounds').value = cfg.rounds;
+    $('team-prompt').value = cfg.prompt;
+    $('team-dir').value = S.config.cwd;
+    $('team-scope').value = cfg.scope;
+    $('team-web').disabled = false;
+    $('team-web').checked = cfg.internet;
+    showRisk();
+    $('team-slots').checked = cfg.slots;
+    $('team-error').textContent = '';
+    $('team-leave').hidden = S.config.mode !== 'sandbox';
+    $('team-list').replaceChildren();
+    for(let i=0;i<8;i++) {
+      const row = el('div'), tag = 'A' + (i+1);
+      row.textContent = tag;
+      for(const field of ['name','role']) {
+        const box = el('input');
+        box.placeholder = field === 'name' ? 'Имя' : 'Роль (необязательно)';
+        box.maxLength = field === 'name' ? 48 : 500;
+        box.setAttribute('aria-label',tag+' '+box.placeholder);
+        box.value = cfg.agents[i]?.[field] || '';
+        row.append(box);
+      }
+      $('team-list').append(row);
+    }
+    teamFields();
+    teamDialog.showModal();
+  }
+  $('team-effort').onchange = () => {
+    $('team-rounds').value = $('team-effort').value === 'persistent' ? 10000 : 12;
+    teamFields();
+  };
+  $('team-count').onchange = teamFields;
+  $('btn-sandbox').onclick = openTeam;
+  $('team-close').onclick = () => teamDialog.close();
+  $('team-leave').onclick = () => { teamDialog.close(); setConfig({mode:'ask'}); };
+  let savedWeb;
+  function showRisk() {
+    const full = $('team-scope').value === 'full';
+    $('team-risk').hidden = !full;
+    $('team-confirm').checked = false;
+    $('team-confirm').required = full;
+    const web = $('team-web');
+    if (full) { savedWeb = web.checked; web.checked = true; }
+    else if (web.disabled) web.checked = savedWeb;
+    web.disabled = full;
+  }
+  $('team-scope').onchange = showRisk;
+  const picker = $('dir-dialog');
+  let preview, browse;
+  async function listDir(path) {
+    browse?.abort();
+    const ac = browse = new AbortController();
+    $('dir-error').textContent = 'Загрузка…';
+    $('dir-list').replaceChildren();
+    $('dir-path').value = path;
+    $('dir-choose').disabled = $('dir-up').disabled = true;
+    try {
+      const r = await api('pick-folder',{path},AbortSignal.any([ac.signal,AbortSignal.timeout(8000)]));
+      if (ac.signal.aborted) return;
+      $('dir-path').value = r.cwd;
+      $('dir-up').onclick = () => listDir(r.parent);
+      $('dir-up').disabled = r.parent === r.cwd;
+      $('dir-choose').disabled = false;
+      $('dir-error').textContent = '';
+      for (const f of r.folders) {
+        const button = el('button');
+        button.type = 'button';
+        button.textContent = '▸ ' + f.name;
+        button.onclick = () => listDir(f.path);
+        $('dir-list').append(button);
+      }
+      if (!r.folders.length) $('dir-list').textContent = 'Нет вложенных папок';
+      $('dir-list').scrollTop = 0;
+    } catch (e) { if (!ac.signal.aborted) $('dir-error').textContent = e.message; }
+  }
+  function chooseFolder(team) {
+    if (picker.open || S.busy) return;
+    preview = team;
+    picker.showModal();
+    listDir(team && $('team-dir').value || S.config.cwd);
+  }
+  picker.onclose = () => browse?.abort();
+  $('dir-cancel').onclick = () => picker.close();
+  $('dir-form').onsubmit = e => { e.preventDefault(); listDir($('dir-path').value.trim()); };
+  $('dir-choose').onclick = async () => {
+    const cwd = $('dir-path').value.trim();
+    try {
+      if (preview) $('team-dir').value = cwd;
+      else await api('config',{cwd});
+      picker.close();
+    } catch (e) { $('dir-error').textContent = e.message; }
+  };
+  $('team-pick').onclick = () => chooseFolder(true);
+  $('team-form').onsubmit = async e => {
+    e.preventDefault();
+    const count = +$('team-count').value;
+    const agents = [...$('team-list').children].slice(0,count).map(row=>{
+      const [name,role] = row.querySelectorAll('input');
+      return {name:name.value,role:role.value};
+    });
+    try {
+      $('team-error').textContent = '';
+      $('team-save').textContent = 'Сохраняю…';
+      $('team-save').disabled = true;
+      const sandbox = {count,agents,prompt:$('team-prompt').value,effort:$('team-effort').value,
+        rounds:+$('team-rounds').value,scope:$('team-scope').value,
+        internet:$('team-web').checked, slots:$('team-slots').checked};
+      await api('config',{mode:'sandbox',cwd:$('team-dir').value.trim(),sandbox,confirmFull:$('team-confirm').checked},AbortSignal.timeout(10000));
+      toast('Sandbox применён');
+      teamDialog.close();
+      input.focus();
+    } catch(e) { $('team-error').textContent = e.message; }
+    finally { $('team-save').disabled = false; $('team-save').textContent = 'Применить Sandbox'; }
+  };
+  function forceStop() {
+    S.queue.length = 0;
+    renderQueue();
+    phase('Прерываю…');
+    api('stop',{}).catch(e=>toast(e.message));
+  }
+  $('force-stop').onclick = forceStop;
 
   function renderModels() {
     const menu = $('model-menu');
@@ -351,15 +596,14 @@
       return;
     }
     menu.innerHTML = S.models.map(m => `<button class="item${m.id === S.config.model ? ' sel' : ''}" data-id="${esc(m.id)}">
-      <span class="name">${esc(m.id)}</span>${m.loaded ? '<span class="tag l">загружена</span>' : ''}${m.vision ? '<span class="tag v">vision</span>' : ''}${m.tools ? '<span class="tag">tools</span>' : ''}${m.ctx || m.maxCtx ? `<span class="tag">${fmt(m.ctx || m.maxCtx)}</span>` : ''}</button>`).join('') +
+      <span class="name">${esc(m.id)}</span>${m.loaded ? '<span class="tag l">загружена</span>' : ''}${m.quant ? `<span class="tag">${esc(m.quant)}</span>` : ''}${m.moe ? '<span class="tag">MoE</span>' : ''}${m.vision ? '<span class="tag v">vision</span>' : ''}${m.tools ? '<span class="tag">tools</span>' : ''}${m.ctx ? `<span class="tag">${fmt(m.ctx)}</span>` : ''}</button>`).join('') +
       `<div class="foot">Незагруженная модель загрузится при первом запросе</div>`;
     menu.querySelectorAll('.item').forEach(b => b.onclick = () => { S.config.model = b.dataset.id; menu.hidden = true; updateHeader(); updateHints(); setConfig({ model: b.dataset.id }); toast('Модель: ' + b.dataset.id); });
   }
   $('btn-model').onclick = e => { e.stopPropagation(); const m = $('model-menu'); m.hidden = !m.hidden; if (!m.hidden) api('models').catch(() => {}); };
   document.addEventListener('click', e => { if (!e.target.closest('.model-wrap')) $('model-menu').hidden = true; if (!e.target.closest('.input')) $('slash').hidden = true; });
 
-  $('btn-cwd').onclick = async () => { try { const r = await api('pick-folder', {}); toast('Папка: ' + shortPath(r.cwd)); } catch (e) { toast(e.message); } };
-
+  $('btn-cwd').onclick = () => chooseFolder(false);
   // ───────────────────────── approvals
   let appr = null;
   function showApprove(req) {
@@ -371,7 +615,7 @@
     let detail = '', q = 'Выполнить?';
     if (req.diff) { detail = diffHtml(req.diff); q = req.isNew ? `Создать ${esc(req.path)}?` : `Изменить ${esc(req.path)}?`; }
     else if (req.cmd) { detail = `<div class="cmd">${esc(req.cmd)}</div>`; q = req.name === 'computer' ? 'Выполнить действие на компьютере?' : 'Выполнить команду?'; }
-    const opts = [['yes', 'Да'], ['always', `Да, и не спрашивать для ${esc(name)} в этом чате`], ['no', 'Нет, сказать иначе']];
+    const opts = [['yes', 'Да'], ['always', `Да, и не спрашивать для ${esc(name)} ${S.config.mode === 'sandbox' ? 'до конца запуска' : 'в этом чате'}`], ['no', 'Нет, сказать иначе']];
     box.innerHTML = `<div class="t">${esc(name)} <span>${esc(arg)}</span></div>${detail}<div class="q">${q}</div>` +
       opts.map((o, i) => `<button class="opt${i === 0 ? ' sel' : ''}" data-d="${o[0]}"><span class="cur">❯</span>${i + 1}. ${o[1]}${o[0] === 'no' ? ' <span class="k">(esc)</span>' : ''}</button>`).join('');
     box.hidden = false;
@@ -466,42 +710,61 @@
     artifact: ['Артефакты', 'страницы, документы, схемы'],
     web: ['Интернет', 'поиск и чтение сайтов'],
     computer: ['Компьютер', 'мультикурсор, серии скриншотов, мышь/клавиатура'],
-    subagent: ['Субагенты', 'изолированные подзадачи в чистом контексте']
+    blender: ['Blender 3D', 'запуск GUI, Python bpy-скрипты и рендер-просмотр'],
+    subagent: ['Субагенты', 'изолированные подзадачи (в 1-слотовом LM Studio сбрасывает KV-кэш)']
   };
   const PROFILES = [['fast', 'быстрый'], ['balanced', 'баланс'], ['deep', 'полный']];
   function renderSettings() {
     const c = S.config, o = S.overhead || {};
     const m = $('settings');
+    const scroll = m.scrollTop;
+    const model = S.models.find(x => x.id === c.model) || {};
+    const stableEffort = (c.prefillProfile || 'fast') === 'fast' && /qwen4/i.test([model.arch,model.key,c.model].join(' '));
+    const caps = [
+      model.quant, model.loaded ? 'загружена' : 'не загружена',
+      model.vision ? 'зрение' : model.vision === false ? 'только текст' : '',
+      model.tools ? 'нативные вызовы' : model.tools === false ? 'компактные вызовы' : '',
+      model.efforts?.length ? 'режимы ' + model.efforts.join(' / ') : '',
+      model.ctx ? 'окно ' + fmt(model.ctx) : '', model.batch ? 'batch ' + model.batch : '',
+      model.flash ? 'Flash Attention' : ''
+    ].filter(Boolean);
+    const formats = [['auto', 'авто'], [true, 'Турбо'], [false, 'JSON']];
     m.innerHTML = `<h2>Настройки <button id="set-close">✕</button></h2>
+      ${model.id ? `<div class="model-info"><b>${esc(model.id)}</b><div>${esc(caps.join(' · '))}</div></div>` : ''}
       <h3>Инструменты</h3>
       ${Object.keys(TOOL_NAMES).map(k => `<div class="field"><label>${TOOL_NAMES[k][0]}<small>${TOOL_NAMES[k][1]} · ≈${(o.groups || {})[k] || '?'} ток.</small></label><button class="switch${c.tools[k] ? ' on' : ''}" data-tool="${k}"></button></div>`).join('')}
       <h3>Ускорение Prompt Processing</h3>
-      <div class="field"><label>Турбо-схемы (Zero-Schema)<small>передаёт инструменты в 1 строку &lt;tc&gt; вместо тяжёлых JSON Schema (−80% токенов)</small></label><button class="switch${c.turboTools !== false ? ' on' : ''}" id="set-turbo"></button></div>
+      <div class="field"><label>Формат вызовов<small>Авто выбирает JSON для моделей с поддержкой инструментов и Турбо для остальных</small></label><div class="seg" id="set-turbo">${formats.map(([v, name], i) => `<button data-index="${i}" class="${c.turboTools === v ? 'on' : ''}">${name}</button>`).join('')}</div></div>
       <div class="field"><label>Профиль prefill<small>объём чтения файлов, вывода команд и качество скриншотов</small></label><div class="seg" id="set-prof">${PROFILES.map(([k, l]) => `<button class="${(c.prefillProfile || 'fast') === k ? 'on' : ''}" data-prof="${k}">${l}</button>`).join('')}</div></div>
-      <div class="field"><label>Забывать шаги после задачи<small>в контексте остаются только твой запрос и итог работы (размышления и логи забываются)</small></label><button class="switch${c.forgetSteps !== false ? ' on' : ''}" id="set-forget"></button></div>
-      <div class="field"><label>Прогрев KV-кэша<small>заранее прогоняет префикс при смене модели/настроек</small></label><button class="switch${c.warmup ? ' on' : ''}" id="set-warm"></button></div>
+      <div class="field"><label>Забывать шаги после задачи<small>сворачивает тяжёлые ходы (&gt;1.2k ток.) в итог, сохраняет короткие диалоги</small></label><button class="switch${c.forgetSteps !== false ? ' on' : ''}" id="set-forget"></button></div>
+      <div class="field"><label>Отключать &lt;think&gt; на шагах 2+<small>${stableEffort ? 'Быстрый профиль Qwen4 сохраняет режим на всех шагах для повторного использования кэша.' : 'Смена режима может заставить модель заново обработать историю.'}</small></label><button class="switch${!stableEffort && c.moeFastSteps === true ? ' on' : ''}" id="set-moefast" ${stableEffort ? 'disabled' : ''}></button></div>
+      <div class="field"><label>Прогрев KV-кэша<small>Только для загруженной модели. В быстром профиле после ответа прогрев не запускается.</small></label><button class="switch${c.warmup ? ' on' : ''}" id="set-warm"></button></div>
       <h3>Модель</h3>
-      <div class="field"><label>Размышления<small>reasoning_effort + короткая подсказка глубины (10–20 ток.) для моделей вроде Qwen</small></label><div class="seg" id="set-think">${THINK_LEVELS.map(l => `<button class="${thinkVal(c.thinking) === l ? 'on' : ''}" data-lvl="${l}">${THINK_LABEL[l]}</button>`).join('')}</div></div>
-      <div class="field"><label>Макс. токенов ответа<small>0 — без ограничения</small></label><input type="number" id="set-max" value="${c.maxTokens}"></div>
+      <div class="field"><label>Размышления<small>${Array.isArray(model.efforts) ? (model.efforts.length ? 'поддерживаемые уровни модели: ' + model.efforts.join(' · ') : 'эта модель не поддерживает размышления') : 'уровни уточнятся после ответа модели'}</small></label><div class="seg" id="set-think">${allowedThinkLevels().length ? allowedThinkLevels().map(l => `<button class="${thinkVal(c.thinking) === l ? 'on' : ''}" data-lvl="${l}">${THINK_LABEL[l] || l}</button>`).join('') : '<button disabled>нет</button>'}</div></div>
+      <div class="field"><label>Макс. токенов ответа<small>0 — по свободному месту в контексте</small></label><input type="number" id="set-max" value="${c.maxTokens}"></div>
       <div class="field"><label>Температура</label><input type="number" step="0.05" id="set-temp" value="${c.temperature}"></div>
       <div class="field"><label>Шагов на задачу</label><input type="number" id="set-steps" value="${c.maxSteps}"></div>
       <div class="field"><label>Ширина скриншота<small>меньше — быстрее prefill и меньше токенов</small></label><input type="number" id="set-shot" value="${c.shotWidth}"></div>
-      <div class="field"><label>Адрес LM Studio</label><input type="text" id="set-url" value="${esc(c.baseUrl)}"></div>
-      <div class="overhead">Каждый запрос несёт системный промпт ≈ <b>${o.system}</b> ток. + инструменты ≈ <b>${o.tools}</b> ток. Префикс стабилен, поэтому LM Studio переиспользует KV-кэш.</div>`;
+      <div class="field"><label>Адрес сервера<small>LM Studio или OpenAI-совместимый API (например, Colab)</small></label><input type="text" id="set-url" value="${esc(c.baseUrl)}"></div>
+      <div class="field"><label>API-ключ<small>Bearer-токен для удалённого сервера (оставь пустым для локального LM Studio)</small></label><input type="password" id="set-apikey" value="${esc(c.apiKey || '')}" placeholder="sk-... (необязательно)" autocomplete="off"></div>
+      <div class="overhead">Системный промпт ≈ <b>${o.system}</b> ток. + инструменты ≈ <b>${o.tools}</b> ток. Оценка зависит от выбранного набора.</div>`;
     m.querySelector('#set-close').onclick = closeSettings;
     m.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => { b.classList.toggle('on'); setConfig({ tools: { [b.dataset.tool]: b.classList.contains('on') } }); });
-    m.querySelector('#set-turbo').onclick = e => { e.target.classList.toggle('on'); setConfig({ turboTools: e.target.classList.contains('on') }); };
+    m.scrollTop = scroll;
+    m.querySelectorAll('#set-turbo button').forEach(b => b.onclick = () => setConfig({ turboTools: formats[b.dataset.index][0] }));
     m.querySelectorAll('#set-prof button').forEach(b => b.onclick = () => setConfig({ prefillProfile: b.dataset.prof }));
     m.querySelector('#set-forget').onclick = e => { e.target.classList.toggle('on'); setConfig({ forgetSteps: e.target.classList.contains('on') }); };
+    m.querySelector('#set-moefast').onclick = e => { e.target.classList.toggle('on'); setConfig({ moeFastSteps: e.target.classList.contains('on') }); };
     m.querySelector('#set-warm').onclick = e => { e.target.classList.toggle('on'); setConfig({ warmup: e.target.classList.contains('on') }); };
     m.querySelectorAll('#set-think button').forEach(b => b.onclick = () => setThink(b.dataset.lvl));
     const num = (id, key) => m.querySelector(id).onchange = e => setConfig({ [key]: Number(e.target.value) });
     num('#set-max', 'maxTokens'); num('#set-temp', 'temperature'); num('#set-steps', 'maxSteps'); num('#set-shot', 'shotWidth');
     m.querySelector('#set-url').onchange = e => { setConfig({ baseUrl: e.target.value.trim() }); setTimeout(() => api('models').catch(() => {}), 300); };
+    m.querySelector('#set-apikey').onchange = e => { setConfig({ apiKey: e.target.value.trim() }); setTimeout(() => api('models').catch(() => {}), 300); };
   }
-  function openSettings() { renderSettings(); $('settings').hidden = false; document.getElementById('app').classList.add('modal-open'); }
+  function openSettings() { if (S.config.mode === 'sandbox') return openTeam(); renderSettings(); $('settings').hidden = false; document.getElementById('app').classList.add('modal-open'); }
   function closeSettings() { $('settings').hidden = true; document.getElementById('app').classList.remove('modal-open'); }
-  $('btn-settings').onclick = openSettings;
+  $('btn-settings').onclick = () => S.config.mode === 'sandbox' ? openTeam() : openSettings();
 
   function lightbox(src) { $('lightbox-img').src = src; $('lightbox').hidden = false; }
   $('lightbox').onclick = () => { $('lightbox').hidden = true; };
@@ -509,8 +772,8 @@
   // ───────────────────────── slash commands
   const COMMANDS = [
     ['/help', 'список команд'], ['/new', 'новый чат'], ['/clear', 'новый чат'], ['/compact', 'сжать контекст в краткую сводку'],
-    ['/resume', 'история чатов'], ['/model', 'выбрать модель'], ['/cwd', 'сменить рабочую папку'], ['/mode', 'режим разрешений: ask | edits | auto'],
-    ['/think', 'размышления: off | on | low | medium | high | xhigh | max'], ['/preset', 'пресет инструментов: auto | chat | code | desktop | custom'], ['/tools', 'вкл/выкл группу: files shell artifact web computer subagent'], ['/context', 'сколько токенов съедает обвязка'], ['/warmup', 'прогреть KV-кэш префикса в LM Studio'], ['/bench', 'замерить скорость Prompt Processing (TTFT и tok/s)'],
+    ['/resume', 'история чатов'], ['/model', 'выбрать модель'], ['/cwd', 'сменить рабочую папку'], ['/mode', 'режим разрешений: ask | edits | auto | sandbox'], ['/sandbox','настроить команду и доступ'],
+    ['/search', 'поиск со ссылками без запуска модели'], ['/think', 'уровень размышлений (только поддерживаемые моделью) | persistent (Sandbox)'], ['/preset', 'пресет инструментов: auto | chat | code | desktop | custom'], ['/tools', 'вкл/выкл группу: files shell artifact web computer blender subagent'], ['/context', 'сколько токенов съедает обвязка'], ['/warmup', 'прогреть KV-кэш префикса в LM Studio'], ['/bench', 'замерить скорость Prompt Processing (TTFT и tok/s)'],
     ['/artifacts', 'показать панель артефактов'], ['/settings', 'настройки'], ['/open', 'открыть рабочую папку в проводнике']
   ];
   let slashSel = 0;
@@ -530,6 +793,7 @@
     const arg = rest.join(' ');
     switch (cmd) {
       case '/help': add(textNode('**Команды**\n\n' + COMMANDS.map(c => `- \`${c[0]}\` — ${c[1]}`).join('\n') + '\n\n**Клавиши:** Enter — отправить · Shift+Enter — перенос · Esc — прервать · Shift+Tab — режим · ↑ — прошлый запрос · Ctrl+V — вставить картинку')); return true;
+      case '/search': if (!arg) { toast('Введи запрос после /search'); return true; } return false;
       case '/new': case '/clear': newChat(); return true;
       case '/compact': api('compact', {}).catch(e => toast(e.message)); return true;
       case '/resume': openDrawer(); return true;
@@ -538,12 +802,24 @@
         else $('btn-model').click();
         return true;
       case '/cwd': if (arg) setConfig({ cwd: arg }).then(() => toast('Папка: ' + arg)); else $('btn-cwd').click(); return true;
-      case '/mode': if (MODES[arg]) { S.config.mode = arg; updateHints(); setConfig({ mode: arg }); } else cycleMode(); return true;
+      case '/sandbox': openTeam(); return true;
+      case '/mode': if (arg === 'sandbox') { openTeam(); return true; } if (S.busy && S.config.mode === 'sandbox') return true; if (MODES[arg]) { S.config.mode = arg; updateHints(); setConfig({ mode: arg }); } else cycleMode(); return true;
       case '/think': {
+        if (S.config.mode === 'sandbox') {
+          if (['low','medium','persistent'].includes(arg)) setConfig({thinking:arg});
+          else openTeam();
+          return true;
+        }
+        if (arg === 'persistent') { openTeam(); $('team-effort').value='persistent'; $('team-effort').onchange(); return true; }
         const a = arg.toLowerCase();
-        if (!a) { cycleThink(); toast('Размышления: ' + THINK_LABEL[thinkVal(S.config.thinking)]); }
-        else if (a === 'off' || a === 'none' || a === 'выкл' || a === 'on' || a === 'вкл' || THINK_LEVELS.includes(a)) { const v = thinkVal(a); setThink(v); toast('Размышления: ' + THINK_LABEL[v]); }
-        else toast('Уровни: off, on, low, medium, high, xhigh, max');
+        const allowed = allowedThinkLevels();
+        if (!allowed.length) { toast('Эта модель не поддерживает размышления'); return true; }
+        if (!a) { cycleThink(); const cur = thinkVal(S.config.thinking); toast('Размышления: ' + (THINK_LABEL[cur] || cur)); }
+        else {
+          const norm = a === 'выкл' ? (allowed.includes('off') ? 'off' : 'none') : a === 'вкл' ? 'on' : a;
+          if (allowed.includes(norm)) { setThink(norm); toast('Размышления: ' + (THINK_LABEL[norm] || norm)); }
+          else toast('Модель поддерживает только: ' + allowed.join(', '));
+        }
         return true;
       }
       case '/tools': {
@@ -553,7 +829,7 @@
       }
       case '/context': {
         const o = S.overhead, u = S.last;
-        add(textNode(`**Контекст**\n\n| | токены |\n|---|---|\n| системный промпт | ≈${o.system} |\n| инструменты | ≈${o.tools} |\n| последний запрос | ${u ? u.prompt : '—'} |\n| окно модели | ${S.ctx || '—'} |\n\nИстория append-only без изменения прошлых сообщений для сохранения KV-кэша; размышления \`<think>\` вырезаются при сохранении, старые скриншоты ротируются; при 80% окна история сжимается в сводку.`));
+        add(textNode(`**Контекст**\n\n| | токены |\n|---|---|\n| системный промпт | ≈${o.system} |\n| инструменты | ≈${o.tools} |\n| последний запрос | ${u ? u.prompt : '—'} |\n| окно модели | ${S.ctx || '—'} |\n\nПри нехватке места сокращаются старые ходы и вывод инструментов. Команда /compact создаёт сводку с помощью модели.`));
         return true;
       }
       case '/preset': if (PRESETS.includes(arg)) { S.config.toolPreset = arg; updateHints(); setConfig({ toolPreset: arg }); toast('Пресет: ' + PRESET_LABEL[arg]); } else cyclePreset(); return true;
@@ -581,7 +857,8 @@
     if (log.querySelector('.welcome')) log.innerHTML = '';
     stick = true;
     add(userNode(text, images, files));
-    api('send', { text, images, files }).catch(e => { add(noteNode(e.message, 'error')); });
+    setBusy(true);
+    api('send', { text, images, files }).catch(e => { setBusy(false); add(noteNode(e.message, 'error')); });
   }
   function renderQueue() {
     const q = $('queue');
@@ -613,6 +890,8 @@
   });
 
   document.addEventListener('keydown', e => {
+    if (teamDialog.open || picker.open) return;
+    if (e.key === 'Escape' && S.busy && S.config.mode === 'sandbox') { e.preventDefault(); forceStop(); return; }
     if (appr) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); selOpt(appr.sel + (e.key === 'ArrowDown' ? 1 : -1)); return; }
       if (['1', '2', '3'].includes(e.key) && document.activeElement !== input) { e.preventDefault(); decide(['yes', 'always', 'no'][+e.key - 1]); return; }
@@ -625,7 +904,7 @@
       if (!$('settings').hidden) { closeSettings(); return; }
       if (document.getElementById('app').classList.contains('drawer-open')) { closeDrawer(); return; }
       if (!$('slash').hidden) { $('slash').hidden = true; return; }
-      if (S.busy) { api('stop', {}); phase('Прерываю…'); return; }
+      if (S.busy) { forceStop(); return; }
       if (S.queue.length) { S.queue = []; renderQueue(); return; }
     }
     if (e.key === 'Tab' && e.shiftKey) { e.preventDefault(); cycleMode(); return; }
@@ -650,10 +929,11 @@
       r.onload = () => {
         const img = new Image();
         img.onload = () => {
-          const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+          const maxDim = Math.min(1280, Math.max(512, Number(S.config.shotWidth) || 768));
+          const k = Math.min(1, maxDim / Math.max(img.width, img.height));
           const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
           c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-          res(c.toDataURL('image/jpeg', 0.85));
+          res(c.toDataURL('image/jpeg', 0.78));
         };
         img.src = r.result;
       };

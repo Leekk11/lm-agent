@@ -6,6 +6,7 @@
 <title>LM Agent</title>
 <link rel="icon" href="favicon.svg">
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="team.css">
 </head>
 <body>
 <div id="app">
@@ -18,6 +19,8 @@
       <div class="menu" id="model-menu" hidden></div>
     </div>
     <button class="icon" id="btn-artifacts" title="Артефакты" hidden>▣<span class="badge" id="art-count"></span></button>
+    <button id="btn-sandbox" title="Настроить команду и доступ">Sandbox</button>
+    <button id="force-stop" hidden>■ Стоп</button>
     <button class="icon" id="btn-settings" title="Настройки (Ctrl+,)">⚙</button>
   </header>
 
@@ -67,6 +70,36 @@
 
   <div id="drawer" class="drawer"><div class="drawer-head"><b>История</b><button id="new-chat">+ Новый чат</button></div><div id="sessions"></div></div>
   <div id="scrim"></div>
+  <dialog id="dir-dialog" aria-label="Выбор папки">
+    <form id="dir-form"><h3>Рабочая папка</h3>
+      <div class="dir-row"><button type="button" id="dir-up">↑ Выше</button><input id="dir-path" required aria-label="Путь к папке"><button>Открыть</button></div>
+      <div id="dir-list"></div><div id="dir-error" role="alert"></div>
+      <div class="dir-row"><button type="button" id="dir-cancel">Отмена</button><button type="button" id="dir-choose">Выбрать эту папку</button></div>
+    </form>
+  </dialog>
+  <dialog id="team-dialog" aria-labelledby="team-heading">
+    <form id="team-form">
+      <header><h2 id="team-heading">Sandbox</h2><button type="button" id="team-close" aria-label="Закрыть">✕</button></header>
+      <p>Одна модель · агенты работают по очереди и видят общий чат.</p>
+      <div class="team-grid">
+        <label>Агентов<select id="team-count"></select></label>
+        <label>Усилие<select id="team-effort"><option>low</option><option>medium</option><option>persistent</option></select></label>
+        <label>Лимит раундов<input id="team-rounds" type="number" min="1" max="1000000" required></label>
+      </div>
+      <p id="team-explain"></p>
+      <label>Общий системный промпт<textarea id="team-prompt" maxlength="8000" rows="3" placeholder="Как команда должна работать и проверять результат"></textarea></label>
+      <div id="team-list"></div>
+      <h3>Общая среда</h3>
+      <div class="team-path"><input id="team-dir" required aria-label="Рабочая папка"><button type="button" id="team-pick">Выбрать…</button></div>
+      <label>Права агентов<select id="team-scope"><option value="folder">Только выбранная папка · автоправки</option><option value="computer">Весь компьютер · подтверждение записи</option><option value="full">Полный доступ · на свой страх и риск</option></select></label>
+      <label id="team-risk" hidden><span>Агенты смогут без подтверждений менять и удалять файлы, запускать PowerShell, управлять экраном и передавать данные в сеть. Доступ действует до выхода из Sandbox или перезапуска сервера.</span><span><input type="checkbox" id="team-confirm"> Понимаю риск и разрешаю полный доступ</span></label>
+      <label class="team-check"><input id="team-web" type="checkbox"> Интернет для поиска и чтения страниц</label>
+      <label class="team-check"><input id="team-slots" type="checkbox"> Отдельные id_slot для агентов</label>
+      <p>Для LM Studio с одной сессией оставь слоты выключенными. Терминал и экран доступны только при полном доступе. Журнал хранится в data/sandbox-logs.</p>
+      <div id="team-error" role="alert"></div>
+      <footer><button type="button" id="team-leave">Выйти в режим ask</button><button type="submit" id="team-save">Применить Sandbox</button></footer>
+    </form>
+  </dialog>
   <div id="settings" class="modal" hidden></div>
   <div id="lightbox" hidden><img id="lightbox-img" alt=""></div>
   <div id="toast"></div>
